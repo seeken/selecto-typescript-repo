@@ -11,65 +11,68 @@ import { REPO_ERROR_CODES, RepoError } from "./errors.js";
 const READ_ONLY_DOMAINS = new WeakMap<Domain, Domain>();
 
 /**
- * Returns a cached read-only copy of `domain` without `writes.row_revision`,
- * preserving every table, field, association, join, and tenant boundary.
+ * Returns a cached read-only copy of `domain` without `writes.row_revision`.
+ * It keeps everything a read depends on: fields, associations with their fixed
+ * `where`, conditions, scope keys and join tables, tenant declarations, and
+ * required filters, those the host added in code included.
  * Used for read-only `rows()` (including GROUP BY / aggregates / LEFT JOIN rims)
  * and for PostgreSQL `FOR SHARE` row locks before reading live revisions.
  */
 export function readOnlyDomain(domain: Domain): Domain {
-  const writes = domain.writes as Record<string, unknown> | undefined;
+  const writes = domain.writes;
   if (!writes || !Object.hasOwn(writes, "row_revision")) {
     return domain;
   }
   const cached = READ_ONLY_DOMAINS.get(domain);
   if (cached) return cached;
 
-  let derived: Domain;
-  if (domain.contract !== null) {
-    const clone = structuredClone(domain.contract) as Record<string, unknown>;
-    if (clone.writes && typeof clone.writes === "object") {
-      const w = { ...(clone.writes as Record<string, unknown>) };
-      delete w.row_revision;
-      clone.writes = w;
-    }
-    derived = Domain.parse(clone);
-  } else {
-    const fields: Record<string, string> = {};
-    for (const [k, v] of domain.fields) fields[k] = v;
-    const associations: Record<string, AssociationInput> = {};
-    for (const [k, a] of domain.associations) {
-      const af: Record<string, string> = {};
-      for (const [fk, fv] of a.fields) af[fk] = fv;
-      associations[k] = {
-        table: a.table,
-        fields: af,
-        ownerKey: a.ownerKey,
-        relatedKey: a.relatedKey,
-        joinType: a.joinType,
-        ...(a.primaryKey === undefined ? {} : { primaryKey: a.primaryKey }),
-        ...(a.cardinality === undefined ? {} : { cardinality: a.cardinality }),
-        ...(a.targetTenantField === undefined
-          ? {}
-          : { targetTenantField: a.targetTenantField }),
-      };
-    }
-    derived = new Domain({
-      name: domain.name,
-      table: domain.table,
-      fields,
-      associations,
-      primaryKey: domain.primaryKey,
-      ...(domain.tenantField === undefined
-        ? {}
-        : { tenantField: domain.tenantField }),
-      tenantRequired: domain.tenantRequired,
-      ...(domain.requiredPredicate === undefined
-        ? {}
-        : { requiredPredicate: domain.requiredPredicate }),
-    });
+  let derived =
+    domain.contract === null
+      ? copyWithoutContract(domain)
+      : copyWithContract(domain, domain.contract);
+  if (domain.engineTenant !== undefined) {
+    derived = derived.withEngineTenant(domain.engineTenant);
   }
   READ_ONLY_DOMAINS.set(domain, derived);
   return derived;
+}
+
+function copyWithContract(
+  domain: Domain,
+  contract: Readonly<Record<string, unknown>>,
+): Domain {
+  const document = structuredClone(contract) as Record<string, unknown>;
+  delete (document.writes as Record<string, unknown>).row_revision;
+  // `requiredPredicate` holds the contract's required filters and the host's.
+  delete document.required_filters;
+  return Domain.parse(document, false, domain.requiredPredicate);
+}
+
+function copyWithoutContract(domain: Domain): Domain {
+  const associations: Record<string, AssociationInput> = {};
+  for (const [name, association] of domain.associations) {
+    associations[name] = {
+      ...association,
+      fields: Object.fromEntries(association.fields),
+    };
+  }
+  // The write scope also bounds reads. The operations stay behind.
+  const scope = domain.writes?.scope;
+  return new Domain({
+    name: domain.name,
+    table: domain.table,
+    fields: Object.fromEntries(domain.fields),
+    associations,
+    primaryKey: domain.primaryKey,
+    tenantRequired: domain.tenantRequired,
+    ...(domain.tenantField === undefined
+      ? {}
+      : { tenantField: domain.tenantField }),
+    ...(domain.requiredPredicate === undefined
+      ? {}
+      : { requiredPredicate: domain.requiredPredicate }),
+    ...(scope === undefined ? {} : { writes: { scope } }),
+  });
 }
 
 export type TenantValue = string | number | bigint;
@@ -144,7 +147,9 @@ export class Session {
       ...(!this.unscoped && this.tenant !== undefined && hasTenantScope(domain)
         ? { tenant: this.tenant }
         : {}),
-      ...(Object.keys(this.context).length > 0 ? { context: this.context } : {}),
+      ...(Object.keys(this.context).length > 0
+        ? { context: this.context }
+        : {}),
     };
     return new Engine(domain, this.adapter, scope);
   }

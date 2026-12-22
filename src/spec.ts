@@ -1,8 +1,8 @@
 import {
   Domain,
+  Expression,
   filterFields,
   type Association,
-  type Expression,
 } from "@selecto/typescript";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
 
@@ -41,6 +41,8 @@ export interface Spec {
   readonly domain: Domain;
   readonly primaryKey: string;
   readonly rootFields: readonly string[];
+  /** Fields read to attach child collections and left out of the rows. */
+  readonly linkFields: readonly string[];
   readonly selectedRootFields: ReadonlySet<string>;
   readonly rawSelects: readonly Expression[];
   readonly rims: ReadonlyMap<string, RimSpec>;
@@ -126,8 +128,7 @@ export function getWriteRelationships(
     out.set(name, {
       writable: rec.writable === true || rec.enabled === true,
       cardinality: rec.cardinality === "one" ? "one" : "many",
-      ownership:
-        typeof rec.ownership === "string" ? rec.ownership : "owned",
+      ownership: typeof rec.ownership === "string" ? rec.ownership : "owned",
       allowedOps,
       parentKey,
       childKey,
@@ -176,12 +177,100 @@ export function buildSpec(
     }
   }
 
-  const fields =
-    q.selected.length === 0 && q.selectExprs.length === 0
-      ? [...domain.fields.keys()]
-      : [...q.selected];
+  if (q.distinct) checkDistinct(q);
 
-  return buildSpecForDomain(domain, fields, q.selectExprs, mode, registry);
+  const fields =
+    q.selected.length > 0 || q.selectExprs.length > 0
+      ? q.selected
+      : q.groupBy.length > 0
+        ? q.groupBy
+        : [...domain.fields.keys()];
+
+  return buildSpecForDomain(
+    domain,
+    fields,
+    q.selectExprs,
+    mode,
+    registry,
+    q.groupBy.length > 0
+      ? new Set(q.groupBy)
+      : q.distinct
+        ? new Set(fields)
+        : undefined,
+  );
+}
+
+/** DISTINCT rows are read by grouping on every output, so each has to be a column. */
+function checkDistinct(q: SpecQueryInput): void {
+  const refuse = (message: string, reason: string): never => {
+    throw new RepoError(REPO_ERROR_CODES.INVALID_ARGUMENT, message, { reason });
+  };
+  if (q.groupBy.length > 0) {
+    refuse(
+      "distinct() cannot be combined with groupBy(); grouped rows are distinct when every grouped field is selected",
+      "distinct_group_by",
+    );
+  }
+  if (q.selectExprs.some((expr) => expr.kind !== "field")) {
+    refuse(
+      "distinct() supports selected fields only, not computed or aggregate expressions",
+      "distinct_expression",
+    );
+  }
+}
+
+// Expression kinds that reduce rows, and kinds that hold such an expression
+// without reducing the rows of the query that selects them.
+const AGGREGATE_KINDS: ReadonlySet<string> = new Set([
+  "count",
+  "count_field",
+  "count_distinct",
+  "count_bucket",
+  "sum",
+  "sum_zero",
+  "avg",
+  "min",
+  "max",
+  "true_count",
+  "false_count",
+  "true_percentage",
+  "ratio_of_sums",
+  "grouping",
+  "dimension_display",
+  "stddev_samp",
+  "stddev_pop",
+  "var_samp",
+  "var_pop",
+]);
+const ROW_KINDS: ReadonlySet<string> = new Set([
+  "window",
+  "related_collection",
+  "related_rows",
+  "related_values",
+]);
+
+function isAggregate(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(isAggregate);
+  if (!(value instanceof Expression)) return false;
+  if (AGGREGATE_KINDS.has(value.kind)) return true;
+  return !ROW_KINDS.has(value.kind) && value.arguments.some(isAggregate);
+}
+
+function refuseDuplicateOutput(name: string): never {
+  throw new RepoError(
+    REPO_ERROR_CODES.INVALID_ARGUMENT,
+    `two selected outputs are named ${name}; rename one with .as()`,
+    { output: name, reason: "duplicate_output" },
+  );
+}
+
+/** Refuses a second output of one name, which would overwrite the first in a row object. */
+export function checkOutputNames(names: Iterable<string>): void {
+  const seen = new Set<string>();
+  for (const name of names) {
+    if (seen.has(name)) refuseDuplicateOutput(name);
+    seen.add(name);
+  }
 }
 
 function buildSpecForDomain(
@@ -190,6 +279,7 @@ function buildSpecForDomain(
   rawExprs: readonly Expression[],
   mode: QueryMode,
   registry?: ChildDomainRegistry,
+  groupedFields?: ReadonlySet<string>,
 ): Spec {
   const pk = domain.primaryKey;
   const writeRels = getWriteRelationships(domain, registry);
@@ -242,7 +332,12 @@ function buildSpecForDomain(
     }
   }
 
-  if (pk && !selectedRootFields.has(pk) && rawExprs.length === 0) {
+  if (
+    pk &&
+    !selectedRootFields.has(pk) &&
+    rawExprs.length === 0 &&
+    groupedFields === undefined
+  ) {
     rootFields.unshift(pk);
   }
 
@@ -314,6 +409,37 @@ function buildSpecForDomain(
     });
   }
 
+  const linkFields: string[] = [];
+  for (const child of children.values()) {
+    const key = child.parentKey;
+    if (rootFields.includes(key) || linkFields.includes(key)) continue;
+    if (mode === "cone") {
+      rootFields.push(key);
+      continue;
+    }
+    if (groupedFields ? !groupedFields.has(key) : rawExprs.some(isAggregate)) {
+      throw new RepoError(
+        REPO_ERROR_CODES.INVALID_ARGUMENT,
+        `child collection ${child.name} needs one row per ${key}; select ${key}, and group by it where the query is grouped`,
+        { relationship: child.name, field: key, reason: "child_parent_key" },
+      );
+    }
+    linkFields.push(key);
+  }
+
+  // Expressions without a name of their own are checked once the query has named them.
+  checkOutputNames([
+    ...rootFields,
+    ...rims.keys(),
+    ...children.keys(),
+    ...rawExprs.flatMap((expr) => {
+      if (expr.aliasName) return [expr.aliasName];
+      return expr.kind === "field"
+        ? [String(expr.arguments[0]).split(".").at(-1)!]
+        : [];
+    }),
+  ]);
+
   const updatableRelationships = [...children.values()]
     .filter((c) => c.writable)
     .map((c) => c.name)
@@ -323,6 +449,7 @@ function buildSpecForDomain(
     domain,
     primaryKey: pk,
     rootFields,
+    linkFields,
     selectedRootFields,
     rawSelects: [...rawExprs],
     rims,

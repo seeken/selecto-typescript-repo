@@ -5,7 +5,12 @@ import {
   type QueryResult,
 } from "@selecto/typescript";
 import type { Session } from "./session.js";
-import type { QueryMode, RimSpec, Spec } from "./spec.js";
+import {
+  checkOutputNames,
+  type QueryMode,
+  type RimSpec,
+  type Spec,
+} from "./spec.js";
 
 export interface LoadMeta {
   readonly rootRevisions: readonly string[];
@@ -28,6 +33,7 @@ export interface LoadQueryOptions {
 interface ProjectionSlot {
   readonly rootField?: string;
   readonly rimPath?: readonly string[];
+  readonly linkField?: string;
 }
 
 export async function loadTree(
@@ -73,6 +79,11 @@ async function loadLevel(
     slots.push({});
   }
 
+  for (const field of spec.linkFields) {
+    selectItems.push(field);
+    slots.push({ linkField: field });
+  }
+
   if (selectItems.length > 0) {
     sq = sq.select(...selectItems);
   }
@@ -96,13 +107,27 @@ async function loadLevel(
   }
 
   const result: QueryResult = await engine.all(sq);
+  if (spec.rawSelects.length > 0) {
+    checkOutputNames([
+      ...spec.rootFields,
+      ...spec.rims.keys(),
+      ...spec.children.keys(),
+      ...slots.flatMap((slot, i) =>
+        slot.rootField || slot.rimPath || slot.linkField
+          ? []
+          : [outputName(result, i)],
+      ),
+    ]);
+  }
 
   const rows: Record<string, unknown>[] = [];
+  const links: Record<string, unknown>[] = [];
   const childRevisions: Record<string, Record<string, string>>[] = [];
 
   for (let rowIdx = 0; rowIdx < result.rows.length; rowIdx++) {
     const rawRow = result.rows[rowIdx]!;
     const record: Record<string, unknown> = {};
+    const link: Record<string, unknown> = {};
     const rimBuckets = new Map<string, Record<string, unknown>>();
 
     for (let colIdx = 0; colIdx < slots.length; colIdx++) {
@@ -113,9 +138,10 @@ async function loadLevel(
         record[slot.rootField] = value;
       } else if (slot.rimPath !== undefined) {
         assignNestedRim(rimBuckets, slot.rimPath, value);
+      } else if (slot.linkField !== undefined) {
+        link[slot.linkField] = value;
       } else {
-        const alias = result.columns[colIdx] ?? `col_${colIdx}`;
-        record[alias] = value;
+        record[outputName(result, colIdx)] = value;
       }
     }
 
@@ -126,6 +152,7 @@ async function loadLevel(
     }
 
     rows.push(record);
+    links.push(link);
     childRevisions.push({});
   }
 
@@ -145,10 +172,12 @@ async function loadLevel(
   const childNames = [...spec.children.keys()].sort();
   for (const relName of childNames) {
     const cs = spec.children.get(relName)!;
+    const parentKeys = (
+      spec.linkFields.includes(cs.parentKey) ? links : rows
+    ).map((row) => row[cs.parentKey]);
     const parentIds: unknown[] = [];
     const seen = new Set<string>();
-    for (const row of rows) {
-      const pv = row[cs.parentKey];
+    for (const pv of parentKeys) {
       if (pv === undefined || pv === null) continue;
       const key = canonicalId(pv);
       if (!seen.has(key)) {
@@ -201,7 +230,7 @@ async function loadLevel(
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]!;
-      const pKey = canonicalId(row[cs.parentKey]);
+      const pKey = canonicalId(parentKeys[i]);
       row[relName] = grouped.get(pKey) ?? [];
       if (mode === "cone") {
         const revMap = groupedRevs.get(pKey);
@@ -213,6 +242,10 @@ async function loadLevel(
   }
 
   return { rows, meta: { rootRevisions, childRevisions } };
+}
+
+function outputName(result: QueryResult, index: number): string {
+  return result.columns[index] ?? `col_${index}`;
 }
 
 async function hydrateConeRims(

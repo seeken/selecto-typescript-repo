@@ -1,9 +1,10 @@
-import { Expr, WriteCommand, type Statement } from "@selecto/typescript";
 import {
-  compileDeltaMerge,
-  type CompiledDeltaMerge,
-  type DeltaMergeRow,
-} from "@selecto/typescript/postgresql";
+  Expr,
+  WriteCommand,
+  type Engine,
+  type Statement,
+} from "@selecto/typescript";
+import type { CompiledDeltaMerge } from "@selecto/typescript/postgresql";
 import {
   diffCone,
   type ChildDelta,
@@ -12,7 +13,14 @@ import {
 } from "./diff.js";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
 import { loadTree } from "./loader.js";
+import {
+  mergeAdapter,
+  mergeRetryable,
+  planMerge,
+  type MergeAdapter,
+} from "./merge.js";
 import type { Cone } from "./repo.js";
+import type { Session } from "./session.js";
 import type { ChildSpec } from "./spec.js";
 
 export interface PreviewStatement {
@@ -22,87 +30,110 @@ export interface PreviewStatement {
   readonly params: readonly unknown[];
 }
 
-interface MergeCapableAdapter {
-  serverMajor(): Promise<number>;
-  executeCompiledDeltaMerge(compiled: CompiledDeltaMerge): Promise<unknown>;
-}
+type ChildStep =
+  | {
+      readonly kind: "merge";
+      readonly engine: Engine;
+      readonly merge: CompiledDeltaMerge;
+      readonly commands: readonly WriteCommand[];
+    }
+  | {
+      readonly kind: "write";
+      readonly engine: Engine;
+      readonly command: WriteCommand;
+    };
 
-function asMergeAdapter(adapter: unknown): MergeCapableAdapter | undefined {
-  if (!adapter || typeof adapter !== "object") return undefined;
-  const candidate = adapter as Partial<MergeCapableAdapter>;
-  if (
-    typeof candidate.serverMajor === "function" &&
-    typeof candidate.executeCompiledDeltaMerge === "function"
-  ) {
-    return candidate as MergeCapableAdapter;
-  }
-  return undefined;
-}
-
-function buildChildDeltaMerge(
+/** The writes of one child delta: inserts first, then updates and deletes. */
+function childCommands(
   cone: Cone,
   cs: ChildSpec,
   delta: ChildDelta,
-): CompiledDeltaMerge | undefined {
+): { inserts: WriteCommand[]; changes: WriteCommand[] } {
+  const relation = cs.domain.table;
   const childPk = cs.spec.primaryKey;
   const parentKeyVal = cone.original[cs.parentKey];
-  const tenantField = cs.domain.writeTenantScope?.field ?? cs.domain.tenantField;
-  const tenantVal =
-    !cone.session.unscoped && tenantField ? cone.session.tenant : undefined;
+  const owned = (childId: unknown) =>
+    Expr.all(Expr.eq(childPk, childId), Expr.eq(cs.childKey, parentKeyVal));
+  return {
+    inserts: delta.create.map(
+      (row) =>
+        new WriteCommand({
+          operation: "insert",
+          relation,
+          assignments: { ...row, [cs.childKey]: parentKeyVal },
+          expectedCount: 1,
+        }),
+    ),
+    changes: [
+      ...delta.update.map(
+        ({ [childPk]: childId, ...patch }) =>
+          new WriteCommand({
+            operation: "update",
+            relation,
+            assignments: patch,
+            predicate: owned(childId),
+            expectedCount: 1,
+          }),
+      ),
+      ...delta.delete.map(
+        (row) =>
+          new WriteCommand({
+            operation: "delete",
+            relation,
+            predicate: owned(row[childPk]),
+            expectedCount: 1,
+          }),
+      ),
+    ],
+  };
+}
 
-  const rows: DeltaMergeRow[] = [];
-  let seq = 0;
-
-  for (const row of delta.create) {
-    const assignments: Record<string, unknown> = {
-      ...row,
-      [cs.childKey]: parentKeyVal,
-    };
-    if (tenantField && tenantVal !== undefined) {
-      assignments[tenantField] = tenantVal;
+/** The child writes of a cone update in order, each group as one MERGE where `planMerge` allows it. */
+async function* childSteps(
+  session: Session,
+  cone: Cone,
+  diff: DiffResult,
+): AsyncGenerator<ChildStep> {
+  const adapter = await mergeAdapter(session.adapter);
+  for (const relName of Object.keys(diff.children).sort()) {
+    const cs = cone.spec.children.get(relName)!;
+    const engine = session.engine(cs.domain);
+    const { inserts, changes } = childCommands(
+      cone,
+      cs,
+      diff.children[relName]!,
+    );
+    // Beside other changes, a MERGE inserts rows in the planner's order, and
+    // new rows take their generated keys in that order. Several inserts
+    // therefore have a MERGE of their own.
+    const groups =
+      inserts.length > 1 ? [inserts, changes] : [[...inserts, ...changes]];
+    for (const commands of groups) {
+      const merge = adapter && (await planMerge(adapter, engine, commands));
+      if (merge) {
+        yield { kind: "merge", engine, merge, commands };
+        continue;
+      }
+      for (const command of commands) yield { kind: "write", engine, command };
     }
-    rows.push({ rowId: `ins_${seq++}`, op: "insert", assignments });
   }
+}
 
-  for (const row of delta.update) {
-    const { [childPk]: childId, ...patch } = row;
-    const match: Record<string, unknown> = {
-      [childPk]: childId,
-      [cs.childKey]: parentKeyVal,
-    };
-    if (tenantField && tenantVal !== undefined) {
-      match[tenantField] = tenantVal;
-    }
-    rows.push({
-      rowId: `upd_${seq++}`,
-      op: "update",
-      match,
-      assignments: patch,
-    });
+/**
+ * Sends a MERGE under a savepoint. If the database refuses it, the same rows
+ * are written one by one, so the error is the one a single-row write reports.
+ */
+async function executeMerge(
+  session: Session,
+  { engine, merge, commands }: ChildStep & { kind: "merge" },
+): Promise<void> {
+  const adapter = session.adapter as MergeAdapter;
+  try {
+    await adapter.transaction!(() => adapter.executeCompiledDeltaMerge(merge));
+  } catch (error) {
+    if (!mergeRetryable(error)) throw error;
+    for (const command of commands) await engine.executeWrite(command);
   }
-
-  for (const row of delta.delete) {
-    const match: Record<string, unknown> = {
-      [childPk]: row[childPk],
-      [cs.childKey]: parentKeyVal,
-    };
-    if (tenantField && tenantVal !== undefined) {
-      match[tenantField] = tenantVal;
-    }
-    rows.push({ rowId: `del_${seq++}`, op: "delete", match });
-  }
-
-  const fieldTypes: Record<string, string> = {};
-  for (const [k, t] of cs.domain.fields) {
-    fieldTypes[k] = t;
-  }
-
-  return compileDeltaMerge({
-    relation: cs.domain.table,
-    fieldTypes,
-    rows,
-    returning: [childPk],
-  });
 }
 
 export interface ConePreview {
@@ -163,7 +194,11 @@ export class ConePlan {
 
     if (this.usesAnchor) {
       const readEngine = this.cone.session.readEngine(this.cone.spec.domain);
-      const anchorStmt = await compileAnchorStatement(readEngine, pk, this.cone.id);
+      const anchorStmt = await compileAnchorStatement(
+        readEngine,
+        pk,
+        this.cone.id,
+      );
       statements.push({
         kind: "anchor",
         relation,
@@ -190,84 +225,24 @@ export class ConePlan {
       });
     }
 
-    const mergeAdapter = asMergeAdapter(this.cone.session.adapter);
-    const pgMajor = mergeAdapter ? await mergeAdapter.serverMajor() : 0;
-
-    for (const relName of Object.keys(this.diff.children).sort()) {
-      const cs = this.cone.spec.children.get(relName)!;
-      const delta = this.diff.children[relName]!;
-      const childEngine = this.cone.session.engine(cs.domain);
-      const childPk = cs.spec.primaryKey;
-
-      if (pgMajor >= 17) {
-        const merged = buildChildDeltaMerge(this.cone, cs, delta);
-        if (merged) {
-          statements.push({
-            kind: "merge",
-            relation: cs.domain.table,
-            sql: merged.sql,
-            params: merged.params,
-          });
-          continue;
-        }
-      }
-
-      for (const row of delta.create) {
-        const cmd = new WriteCommand({
-          operation: "insert",
-          relation: cs.domain.table,
-          assignments: { ...row, [cs.childKey]: this.cone.original[cs.parentKey] },
-          expectedCount: 1,
-        });
-        const compiled = extractPreview(await childEngine.previewWrite(cmd));
-        statements.push({
-          kind: "insert",
-          relation: cs.domain.table,
-          sql: compiled.sql,
-          params: compiled.params,
-        });
-      }
-
-      for (const row of delta.update) {
-        const { [childPk]: childId, ...patch } = row;
-        const cmd = new WriteCommand({
-          operation: "update",
-          relation: cs.domain.table,
-          assignments: patch,
-          predicate: Expr.all(
-            Expr.eq(childPk, childId),
-            Expr.eq(cs.childKey, this.cone.original[cs.parentKey]),
-          ),
-          expectedCount: 1,
-        });
-        const compiled = extractPreview(await childEngine.previewWrite(cmd));
-        statements.push({
-          kind: "update",
-          relation: cs.domain.table,
-          sql: compiled.sql,
-          params: compiled.params,
-        });
-      }
-
-      for (const row of delta.delete) {
-        const childId = row[childPk];
-        const cmd = new WriteCommand({
-          operation: "delete",
-          relation: cs.domain.table,
-          predicate: Expr.all(
-            Expr.eq(childPk, childId),
-            Expr.eq(cs.childKey, this.cone.original[cs.parentKey]),
-          ),
-          expectedCount: 1,
-        });
-        const compiled = extractPreview(await childEngine.previewWrite(cmd));
-        statements.push({
-          kind: "delete",
-          relation: cs.domain.table,
-          sql: compiled.sql,
-          params: compiled.params,
-        });
-      }
+    for await (const step of childSteps(
+      this.cone.session,
+      this.cone,
+      this.diff,
+    )) {
+      const { sql, params } =
+        step.kind === "merge"
+          ? step.merge
+          : extractPreview(await step.engine.previewWrite(step.command));
+      statements.push({
+        kind:
+          step.kind === "merge"
+            ? "merge"
+            : (step.command.operation as "insert" | "update" | "delete"),
+        relation: step.engine.domain.table,
+        sql,
+        params,
+      });
     }
 
     return {
@@ -297,7 +272,11 @@ export class ConePlan {
         if (supportsForShare(txSession)) {
           const lockEngine = txSession.readEngine(this.cone.spec.domain);
           const lockRes = await lockEngine.all(
-            lockEngine.query().select(pk).where(Expr.eq(pk, this.cone.id)).forShare(),
+            lockEngine
+              .query()
+              .select(pk)
+              .where(Expr.eq(pk, this.cone.id))
+              .forShare(),
           );
           if (lockRes.rows.length !== 1) {
             throw new RepoError(
@@ -338,65 +317,9 @@ export class ConePlan {
         await rootEngine.executeWrite(cmd);
       }
 
-      const mergeAdapter = asMergeAdapter(txSession.adapter);
-      const pgMajor = mergeAdapter ? await mergeAdapter.serverMajor() : 0;
-
-      for (const relName of Object.keys(this.diff.children).sort()) {
-        const cs = this.cone.spec.children.get(relName)!;
-        const delta = this.diff.children[relName]!;
-        const childEngine = txSession.engine(cs.domain);
-        const childPk = cs.spec.primaryKey;
-        const parentKeyVal = this.cone.original[cs.parentKey];
-
-        if (mergeAdapter && pgMajor >= 17) {
-          const merged = buildChildDeltaMerge(this.cone, cs, delta);
-          if (merged) {
-            await mergeAdapter.executeCompiledDeltaMerge(merged);
-            continue;
-          }
-        }
-
-        for (const row of delta.create) {
-          await childEngine.executeWrite(
-            new WriteCommand({
-              operation: "insert",
-              relation: cs.domain.table,
-              assignments: { ...row, [cs.childKey]: parentKeyVal },
-              expectedCount: 1,
-            }),
-          );
-        }
-
-        for (const row of delta.update) {
-          const { [childPk]: childId, ...patch } = row;
-          await childEngine.executeWrite(
-            new WriteCommand({
-              operation: "update",
-              relation: cs.domain.table,
-              assignments: patch,
-              predicate: Expr.all(
-                Expr.eq(childPk, childId),
-                Expr.eq(cs.childKey, parentKeyVal),
-              ),
-              expectedCount: 1,
-            }),
-          );
-        }
-
-        for (const row of delta.delete) {
-          const childId = row[childPk];
-          await childEngine.executeWrite(
-            new WriteCommand({
-              operation: "delete",
-              relation: cs.domain.table,
-              predicate: Expr.all(
-                Expr.eq(childPk, childId),
-                Expr.eq(cs.childKey, parentKeyVal),
-              ),
-              expectedCount: 1,
-            }),
-          );
-        }
+      for await (const step of childSteps(txSession, this.cone, this.diff)) {
+        if (step.kind === "merge") await executeMerge(txSession, step);
+        else await step.engine.executeWrite(step.command);
       }
 
       const reloaded = await loadTree(txSession, this.cone.spec, "cone", {

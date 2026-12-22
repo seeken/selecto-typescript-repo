@@ -4,20 +4,12 @@ import {
   type Domain,
   type Expression,
 } from "@selecto/typescript";
-import {
-  deepClone,
-  type RepoPolicy,
-  type UpdateOptions,
-} from "./diff.js";
+import { deepClone, type RepoPolicy, type UpdateOptions } from "./diff.js";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
 import { loadTree } from "./loader.js";
 import { ConePlan, prepareConeUpdate } from "./plan.js";
 import type { Session } from "./session.js";
-import {
-  buildSpec,
-  getWriteRelationships,
-  type Spec,
-} from "./spec.js";
+import { buildSpec, getWriteRelationships, type Spec } from "./spec.js";
 
 /**
  * Editable governed cone loaded from a Selecto query.
@@ -103,6 +95,29 @@ export class Cone {
   }
 }
 
+/** The columns whose distinct combinations a `distinct()` query returns. */
+function distinctGroups(
+  spec: Spec,
+  orderBy: readonly { readonly field: string }[],
+): readonly string[] {
+  const columns = new Set([
+    ...spec.rootFields,
+    ...[...spec.rims.values()].flatMap((rim) =>
+      rim.fields.map((field) => `${rim.name}.${field}`),
+    ),
+    ...spec.rawSelects.map((expr) => String(expr.arguments[0])),
+  ]);
+  const unselected = orderBy.find(({ field }) => !columns.has(field));
+  if (unselected) {
+    throw new RepoError(
+      REPO_ERROR_CODES.INVALID_ARGUMENT,
+      `distinct() rows cannot be ordered by ${unselected.field}, which is not selected`,
+      { field: unselected.field, reason: "distinct_order_by" },
+    );
+  }
+  return [...columns];
+}
+
 interface QueryState {
   readonly selected: readonly string[];
   readonly selectExprs: readonly Expression[];
@@ -177,6 +192,10 @@ export class RepoQuery {
     return this.#next({ groupBy: [...this.#state.groupBy, ...fields] });
   }
 
+  /**
+   * Returns each combination of the selected fields once. The primary key is
+   * not added to such a query, and it can only be ordered by selected fields.
+   */
   distinct(flag = true): RepoQuery {
     return this.#next({ distinct: flag });
   }
@@ -203,7 +222,9 @@ export class RepoQuery {
     const { rows } = await loadTree(this.#session, spec, "rows", {
       predicates: this.#state.predicates,
       orderBy: this.#state.orderBy,
-      groupBy: this.#state.groupBy,
+      groupBy: this.#state.distinct
+        ? distinctGroups(spec, this.#state.orderBy)
+        : this.#state.groupBy,
       ...(this.#state.limit === undefined ? {} : { limit: this.#state.limit }),
       ...(this.#state.offset === undefined
         ? {}
@@ -212,9 +233,14 @@ export class RepoQuery {
     return rows;
   }
 
+  /** Enough rows to tell one match from several, within the caller's own limit. */
+  #atMostTwo(): RepoQuery {
+    return this.limit(Math.min(this.#state.limit ?? 2, 2));
+  }
+
   /** Executes a read-only query expecting exactly one nested row. */
   async row(): Promise<Record<string, unknown>> {
-    const list = await this.limit(2).rows();
+    const list = await this.#atMostTwo().rows();
     if (list.length === 0) {
       throw new RepoError(
         REPO_ERROR_CODES.RECORD_NOT_FOUND,
@@ -269,7 +295,7 @@ export class RepoQuery {
 
   /** Loads a single editable Cone (refuses on 0 or >1 matches). */
   async cone(): Promise<Cone> {
-    const list = await this.limit(2).cones();
+    const list = await this.#atMostTwo().cones();
     if (list.length === 0) {
       throw new RepoError(REPO_ERROR_CODES.RECORD_NOT_FOUND, "cone not found", {
         domain: this.#repo.domain.name,
@@ -328,7 +354,10 @@ export class Repo {
     );
 
     const rootAttrs: Record<string, unknown> = {};
-    const nestedCreates: { relName: string; items: Record<string, unknown>[] }[] = [];
+    const nestedCreates: {
+      relName: string;
+      items: Record<string, unknown>[];
+    }[] = [];
 
     for (const [k, v] of Object.entries(attrs)) {
       if (hostBound.has(k)) {
@@ -352,7 +381,11 @@ export class Repo {
             : [],
         );
         for (const rawItem of v) {
-          if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+          if (
+            !rawItem ||
+            typeof rawItem !== "object" ||
+            Array.isArray(rawItem)
+          ) {
             throw new RepoError(
               REPO_ERROR_CODES.INVALID_ARGUMENT,
               `child items in ${k} must be objects`,
@@ -410,7 +443,8 @@ export class Repo {
       for (const { relName, items } of nestedCreates) {
         const rel = writeRels.get(relName)!;
         const childEngine = txSession.engine(rel.domain);
-        const parentKeyVal = rel.parentKey === pk ? newId : rootAttrs[rel.parentKey];
+        const parentKeyVal =
+          rel.parentKey === pk ? newId : rootAttrs[rel.parentKey];
         for (const item of items) {
           await childEngine.executeWrite(
             new WriteCommand({
