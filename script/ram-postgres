@@ -1,0 +1,178 @@
+#!/bin/sh
+# Ephemeral RAM-disk PostgreSQL for selecto-typescript-repo tests (port 55487).
+set -eu
+
+STATE_FILE="${SELECTO_TS_REPO_RAM_PG_STATE:-/tmp/selecto-typescript-repo-ram-pg.state}"
+RAM_SECTORS="${SELECTO_TS_REPO_RAM_PG_SECTORS:-524288}" # 256 MiB
+PORT="${SELECTO_TS_REPO_RAM_PG_PORT:-55487}"
+PG_USER="${SELECTO_TS_REPO_RAM_PG_USER:-postgres}"
+PG_DB="${SELECTO_TS_REPO_RAM_PG_DB:-selecto_ts_repo_test}"
+
+find_pg_bin() {
+  for dir in /opt/homebrew/opt/postgresql@18/bin /opt/homebrew/opt/postgresql@17/bin /opt/homebrew/bin /usr/local/bin /usr/lib/postgresql/18/bin /usr/lib/postgresql/17/bin /usr/lib/postgresql/16/bin; do
+    if [ -x "$dir/$1" ]; then
+      printf '%s\n' "$dir/$1"
+      return 0
+    fi
+  done
+  command -v "$1"
+}
+
+INITDB=$(find_pg_bin initdb)
+PG_CTL=$(find_pg_bin pg_ctl)
+
+load_state() {
+  RAM_DEV=""
+  RAM_MNT=""
+  PGDATA=""
+  SOCKDIR=""
+  PG_URL=""
+  if [ -f "$STATE_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$STATE_FILE"
+  fi
+}
+
+cmd_start() {
+  load_state
+  if [ -n "$PGDATA" ] && [ -d "$PGDATA" ] && "$PG_CTL" -D "$PGDATA" status >/dev/null 2>&1; then
+    echo "RAM PostgreSQL already running: $PG_URL"
+    return 0
+  fi
+
+  RAM_DEV=""
+  RAM_MNT=""
+  SOCKDIR=""
+  trap 'cmd_abort' EXIT
+  if [ "$(uname -s)" = "Linux" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+    RAM_MNT=$(mktemp -d /dev/shm/selecto_ts_repo_ram_XXXXXX)
+  elif [ "$(uname -s)" = "Darwin" ]; then
+    RAM_DEV=$(hdiutil attach -nomount "ram://$RAM_SECTORS" | awk '{print $1}')
+    RAM_MNT=$(mktemp -d /tmp/selecto_ts_repo_ram_XXXXXX)
+    newfs_hfs -v SelectoTsRepoPG "$RAM_DEV" >/dev/null
+    mount -t hfs -o nobrowse,noatime "$RAM_DEV" "$RAM_MNT"
+  else
+    RAM_MNT=$(mktemp -d /tmp/selecto_ts_repo_ram_XXXXXX)
+  fi
+
+  PGDATA="$RAM_MNT/pgdata"
+  SOCKDIR=$(mktemp -d /tmp/selecto_ts_repo_pgsock_XXXXXX)
+  LOGFILE="$SOCKDIR/postgres.log"
+
+  "$INITDB" -D "$PGDATA" -U "$PG_USER" -A trust --encoding=UTF8 --no-sync >/dev/null 2>&1 \
+    || "$INITDB" -D "$PGDATA" -U "$PG_USER" -A trust --encoding=UTF8 >/dev/null 2>&1
+
+  cat >> "$PGDATA/postgresql.conf" <<CONF
+listen_addresses = '127.0.0.1'
+port = $PORT
+fsync = off
+synchronous_commit = off
+full_page_writes = off
+wal_level = minimal
+max_wal_senders = 0
+checkpoint_timeout = 1h
+shared_buffers = 32MB
+max_connections = 100
+CONF
+
+  "$PG_CTL" -D "$PGDATA" -l "$LOGFILE" -w -o "-k $SOCKDIR" start >/dev/null
+  "$(find_pg_bin createdb)" -h 127.0.0.1 -p "$PORT" -U "$PG_USER" "$PG_DB"
+  PG_URL="postgres://$PG_USER@127.0.0.1:$PORT/$PG_DB"
+
+  cat > "$STATE_FILE" <<EOF
+RAM_DEV='$RAM_DEV'
+RAM_MNT='$RAM_MNT'
+PGDATA='$PGDATA'
+SOCKDIR='$SOCKDIR'
+PG_URL='$PG_URL'
+EOF
+
+  trap - EXIT
+  echo "Started RAM PostgreSQL: $PG_URL (mount: $RAM_MNT, dev: ${RAM_DEV:-tmpfs})"
+}
+
+cmd_abort() {
+  status=$?
+  echo "RAM PostgreSQL failed to start; tearing down." >&2
+  if [ -n "${PGDATA:-}" ] && [ -d "$PGDATA" ]; then
+    "$PG_CTL" -D "$PGDATA" -m immediate -w stop >/dev/null 2>&1 || true
+  fi
+  if [ -n "${RAM_MNT:-}" ] && [ -d "$RAM_MNT" ]; then
+    umount -f "$RAM_MNT" >/dev/null 2>&1 || diskutil unmount force "$RAM_MNT" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${RAM_DEV:-}" ]; then
+    hdiutil detach -force "$RAM_DEV" >/dev/null 2>&1 || true
+  fi
+  [ -n "${RAM_MNT:-}" ] && rm -rf "$RAM_MNT" 2>/dev/null || true
+  [ -n "${SOCKDIR:-}" ] && rm -rf "$SOCKDIR" 2>/dev/null || true
+  rm -f "$STATE_FILE"
+  exit "$status"
+}
+
+cmd_status() {
+  load_state
+  if [ -n "$PGDATA" ] && [ -d "$PGDATA" ] && "$PG_CTL" -D "$PGDATA" status >/dev/null 2>&1; then
+    echo "RUNNING: $PG_URL (pgdata: $PGDATA, dev: ${RAM_DEV:-tmpfs})"
+    return 0
+  fi
+  echo "STOPPED"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    leftovers=$(mount | grep 'selecto_ts_repo_ram_' || true)
+    if [ -n "$leftovers" ]; then
+      echo "Leftover RAM mounts found (run 'mise run pg:ram:cleanup'):"
+      echo "$leftovers"
+    fi
+  fi
+}
+
+cmd_stop() {
+  load_state
+  if [ -n "$PGDATA" ] && [ -d "$PGDATA" ]; then
+    "$PG_CTL" -D "$PGDATA" -m immediate -w stop >/dev/null 2>&1 || true
+  fi
+  if [ -n "$RAM_MNT" ] && [ -d "$RAM_MNT" ]; then
+    umount -f "$RAM_MNT" >/dev/null 2>&1 || diskutil unmount force "$RAM_MNT" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$RAM_DEV" ]; then
+    hdiutil detach -force "$RAM_DEV" >/dev/null 2>&1 || diskutil eject "$RAM_DEV" >/dev/null 2>&1 || true
+  fi
+  [ -n "${RAM_MNT:-}" ] && rm -rf "$RAM_MNT" 2>/dev/null || true
+  [ -n "${SOCKDIR:-}" ] && rm -rf "$SOCKDIR" 2>/dev/null || true
+  rm -f "$STATE_FILE"
+  echo "Stopped RAM PostgreSQL."
+}
+
+cmd_cleanup() {
+  cmd_stop >/dev/null 2>&1 || true
+  if [ "$(uname -s)" = "Darwin" ]; then
+    mount | awk '/selecto_ts_repo_ram_/ {print $1, $3}' | while read -r dev mnt; do
+      [ -d "$mnt/pgdata" ] && "$PG_CTL" -D "$mnt/pgdata" -m immediate -w stop >/dev/null 2>&1 || true
+      umount -f "$mnt" >/dev/null 2>&1 || diskutil unmount force "$mnt" >/dev/null 2>&1 || true
+      hdiutil detach -force "$dev" >/dev/null 2>&1 || diskutil eject "$dev" >/dev/null 2>&1 || true
+      rmdir "$mnt" 2>/dev/null || true
+    done
+  fi
+  rm -rf /tmp/selecto_ts_repo_pgsock_* "$STATE_FILE" 2>/dev/null || true
+  echo "Cleanup complete."
+}
+
+cmd_test() {
+  load_state
+  if [ -z "$PG_URL" ]; then
+    echo "RAM PostgreSQL is not running. Run 'mise run pg:ram:start' first." >&2
+    exit 1
+  fi
+  SELECTO_TS_REPO_POSTGRES_URL="$PG_URL" npm test
+}
+
+case "${1:-}" in
+  start)   cmd_start ;;
+  stop)    cmd_stop ;;
+  status)  cmd_status ;;
+  cleanup) cmd_cleanup ;;
+  test)    cmd_test ;;
+  *)
+    echo "Usage: $0 {start|stop|status|cleanup|test}" >&2
+    exit 2
+    ;;
+esac

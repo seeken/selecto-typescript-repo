@@ -1,0 +1,26 @@
+[tools]
+node = "26.12.1"
+
+[tasks."pg:ram:start"]
+description = "Start an ephemeral RAM-disk PostgreSQL (fsync/synchronous_commit/full_page_writes off)"
+run = "sh script/ram-postgres start"
+
+[tasks."pg:ram:status"]
+description = "Report RUNNING/STOPPED for the RAM PostgreSQL"
+run = "sh script/ram-postgres status"
+
+[tasks."pg:ram:stop"]
+description = "Stop the RAM PostgreSQL and eject its RAM disk"
+run = "sh script/ram-postgres stop"
+
+[tasks."pg:ram:cleanup"]
+description = "Stop the RAM PostgreSQL and clean up orphaned RAM mounts"
+run = "sh script/ram-postgres cleanup"
+
+[tasks.verify]
+description = "Typecheck, build, and run unit + HTTP + in-memory SQLite suites"
+run = "npm run verify"
+
+[tasks."test:pg"]
+description = "Run full TypeScript repo suite against running RAM PostgreSQL"
+run = "sh script/ram-postgres test"

@@ -1,0 +1,54 @@
+{
+  "name": "@selecto/typescript-repo",
+  "version": "0.1.0",
+  "description": "Governed repository and editable cone layer for @selecto/typescript",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": "^24.16.0 || >=26.1.0"
+  },
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    },
+    "./http": {
+      "types": "./dist/src/http.d.ts",
+      "import": "./dist/src/http.js"
+    }
+  },
+  "files": [
+    "dist/src",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test --test-concurrency=1 dist/test/*.test.js",
+    "test:unit": "npm run build && node --test dist/test/diff.test.js dist/test/http.test.js dist/test/sqlite-integration.test.js",
+    "verify": "npm run typecheck && npm run test:unit"
+  },
+  "dependencies": {
+    "@selecto/typescript": "file:../selecto-typescript"
+  },
+  "peerDependencies": {
+    "pg": "^8.16.3"
+  },
+  "peerDependenciesMeta": {
+    "pg": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "@types/pg": "^8.15.5",
+    "pg": "^8.16.3",
+    "typescript": "^5.9.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/seeken/selecto-typescript-repo.git"
+  }
+}
