@@ -1,14 +1,108 @@
 import { Expr, WriteCommand, type Statement } from "@selecto/typescript";
-import { diffCone, type DiffResult, type UpdateOptions } from "./diff.js";
+import {
+  compileDeltaMerge,
+  type CompiledDeltaMerge,
+  type DeltaMergeRow,
+} from "@selecto/typescript/postgresql";
+import {
+  diffCone,
+  type ChildDelta,
+  type DiffResult,
+  type UpdateOptions,
+} from "./diff.js";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
 import { loadTree } from "./loader.js";
 import type { Cone } from "./repo.js";
+import type { ChildSpec } from "./spec.js";
 
 export interface PreviewStatement {
-  readonly kind: "anchor" | "update" | "insert" | "delete";
+  readonly kind: "anchor" | "merge" | "update" | "insert" | "delete";
   readonly relation: string;
   readonly sql: string;
   readonly params: readonly unknown[];
+}
+
+interface MergeCapableAdapter {
+  serverMajor(): Promise<number>;
+  executeCompiledDeltaMerge(compiled: CompiledDeltaMerge): Promise<unknown>;
+}
+
+function asMergeAdapter(adapter: unknown): MergeCapableAdapter | undefined {
+  if (!adapter || typeof adapter !== "object") return undefined;
+  const candidate = adapter as Partial<MergeCapableAdapter>;
+  if (
+    typeof candidate.serverMajor === "function" &&
+    typeof candidate.executeCompiledDeltaMerge === "function"
+  ) {
+    return candidate as MergeCapableAdapter;
+  }
+  return undefined;
+}
+
+function buildChildDeltaMerge(
+  cone: Cone,
+  cs: ChildSpec,
+  delta: ChildDelta,
+): CompiledDeltaMerge | undefined {
+  const childPk = cs.spec.primaryKey;
+  const parentKeyVal = cone.original[cs.parentKey];
+  const tenantField = cs.domain.writeTenantScope?.field ?? cs.domain.tenantField;
+  const tenantVal =
+    !cone.session.unscoped && tenantField ? cone.session.tenant : undefined;
+
+  const rows: DeltaMergeRow[] = [];
+  let seq = 0;
+
+  for (const row of delta.create) {
+    const assignments: Record<string, unknown> = {
+      ...row,
+      [cs.childKey]: parentKeyVal,
+    };
+    if (tenantField && tenantVal !== undefined) {
+      assignments[tenantField] = tenantVal;
+    }
+    rows.push({ rowId: `ins_${seq++}`, op: "insert", assignments });
+  }
+
+  for (const row of delta.update) {
+    const { [childPk]: childId, ...patch } = row;
+    const match: Record<string, unknown> = {
+      [childPk]: childId,
+      [cs.childKey]: parentKeyVal,
+    };
+    if (tenantField && tenantVal !== undefined) {
+      match[tenantField] = tenantVal;
+    }
+    rows.push({
+      rowId: `upd_${seq++}`,
+      op: "update",
+      match,
+      assignments: patch,
+    });
+  }
+
+  for (const row of delta.delete) {
+    const match: Record<string, unknown> = {
+      [childPk]: row[childPk],
+      [cs.childKey]: parentKeyVal,
+    };
+    if (tenantField && tenantVal !== undefined) {
+      match[tenantField] = tenantVal;
+    }
+    rows.push({ rowId: `del_${seq++}`, op: "delete", match });
+  }
+
+  const fieldTypes: Record<string, string> = {};
+  for (const [k, t] of cs.domain.fields) {
+    fieldTypes[k] = t;
+  }
+
+  return compileDeltaMerge({
+    relation: cs.domain.table,
+    fieldTypes,
+    rows,
+    returning: [childPk],
+  });
 }
 
 export interface ConePreview {
@@ -96,11 +190,27 @@ export class ConePlan {
       });
     }
 
+    const mergeAdapter = asMergeAdapter(this.cone.session.adapter);
+    const pgMajor = mergeAdapter ? await mergeAdapter.serverMajor() : 0;
+
     for (const relName of Object.keys(this.diff.children).sort()) {
       const cs = this.cone.spec.children.get(relName)!;
       const delta = this.diff.children[relName]!;
       const childEngine = this.cone.session.engine(cs.domain);
       const childPk = cs.spec.primaryKey;
+
+      if (pgMajor >= 17) {
+        const merged = buildChildDeltaMerge(this.cone, cs, delta);
+        if (merged) {
+          statements.push({
+            kind: "merge",
+            relation: cs.domain.table,
+            sql: merged.sql,
+            params: merged.params,
+          });
+          continue;
+        }
+      }
 
       for (const row of delta.create) {
         const cmd = new WriteCommand({
@@ -228,12 +338,23 @@ export class ConePlan {
         await rootEngine.executeWrite(cmd);
       }
 
+      const mergeAdapter = asMergeAdapter(txSession.adapter);
+      const pgMajor = mergeAdapter ? await mergeAdapter.serverMajor() : 0;
+
       for (const relName of Object.keys(this.diff.children).sort()) {
         const cs = this.cone.spec.children.get(relName)!;
         const delta = this.diff.children[relName]!;
         const childEngine = txSession.engine(cs.domain);
         const childPk = cs.spec.primaryKey;
         const parentKeyVal = this.cone.original[cs.parentKey];
+
+        if (mergeAdapter && pgMajor >= 17) {
+          const merged = buildChildDeltaMerge(this.cone, cs, delta);
+          if (merged) {
+            await mergeAdapter.executeCompiledDeltaMerge(merged);
+            continue;
+          }
+        }
 
         for (const row of delta.create) {
           await childEngine.executeWrite(

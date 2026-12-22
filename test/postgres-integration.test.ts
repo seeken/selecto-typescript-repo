@@ -294,8 +294,12 @@ void test(
       });
       assert.equal(plan.usesAnchor, true);
       const preview = await plan.preview();
+      assert.equal(preview.statements.length, 2);
       assert.equal(preview.statements[0]!.kind, "anchor");
       assert.match(preview.statements[0]!.sql, /FOR SHARE/i);
+      assert.equal(preview.statements[1]!.kind, "merge");
+      assert.match(preview.statements[1]!.sql, /^MERGE INTO "option_choices" AS target/i);
+      assert.match(preview.statements[1]!.sql, /merge_action\(\)/i);
 
       await plan.execute();
 
