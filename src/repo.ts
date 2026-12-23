@@ -10,8 +10,10 @@ import { loadTree } from "./loader.js";
 import { ConePlan, prepareConeUpdate, writtenRow } from "./plan.js";
 import {
   WrittenChildren,
+  needsJoin,
   requireFixedFields,
   withChildTenant,
+  withParentTenant,
 } from "./related.js";
 import {
   admitRead,
@@ -459,8 +461,8 @@ export class Repo {
     for (const { relName, items } of nestedCreates) {
       const rel = writeRels.get(relName)!;
       childWriteEngine(session, this.domain, rel);
-      requireFixedFields(relName, rel, items);
-      if (rel.joined && items.length > 0) admitRead(session, this.domain);
+      requireFixedFields(session, relName, rel, items);
+      if (needsJoin(session, rel) && items.length > 0) admitRead(session, this.domain);
       if (holdsChildren(session, this.domain, false, rel))
         childKeys.add(rel.parentKey);
     }
@@ -505,7 +507,7 @@ export class Repo {
 
       for (const { relName, items } of nestedCreates) {
         const rel = writeRels.get(relName)!;
-        const childEngine = childWriteEngine(txSession, this.domain, rel);
+        const joined = needsJoin(session, rel);
         const parentKeyVal =
           rel.parentKey === pk
             ? newId
@@ -520,6 +522,12 @@ export class Repo {
             { domain: this.domain.name, relationship: relName },
           );
         }
+        if (items.length === 0) continue;
+        const childEngine = childWriteEngine(
+          txSession,
+          this.domain,
+          await withParentTenant(txSession, this.domain, newId, relName, rel),
+        );
         const childPk = rel.domain.primaryKey;
         const created: unknown[] = [];
         for (const item of items) {
@@ -529,12 +537,12 @@ export class Repo {
               relation: rel.domain.table,
               assignments: { ...item, [rel.childKey]: parentKeyVal },
               expectedCount: 1,
-              ...(rel.joined ? { metadata: { returning: [childPk] } } : {}),
+              ...(joined ? { metadata: { returning: [childPk] } } : {}),
             }),
           );
           created.push(values?.[childPk]);
         }
-        if (rel.joined && items.length > 0)
+        if (joined)
           await new WrittenChildren(
             txSession,
             this.domain,

@@ -9,6 +9,71 @@ import type { NormalizedWriteRel } from "./spec.js";
 import { canonicalId } from "./value.js";
 
 /**
+ * The tenant columns to compare between a parent and its children in a session
+ * whose own tenant does not limit both.
+ */
+export function comparedTenants(
+  session: Session,
+  { tenants, domain }: NormalizedWriteRel,
+): NormalizedWriteRel["tenants"] {
+  return session.unscoped && tenants && domain.fields.has(tenants.child)
+    ? tenants
+    : undefined;
+}
+
+/** Whether only a query on the parent tells which children it relates. */
+export function needsJoin(session: Session, rel: NormalizedWriteRel): boolean {
+  return (
+    rel.joined ||
+    (session.unscoped &&
+      rel.tenants !== undefined &&
+      !rel.domain.fields.has(rel.tenants.child))
+  );
+}
+
+/** The tenant columns to compare in a read, unless a query on the parent does so. */
+export function readTenants(
+  session: Session,
+  rel: NormalizedWriteRel,
+): NormalizedWriteRel["tenants"] {
+  return needsJoin(session, rel) ? undefined : comparedTenants(session, rel);
+}
+
+/**
+ * The relationship as the parent row with this key may write it: in an unscoped
+ * session its children must have the parent's tenant.
+ */
+export async function withParentTenant(
+  session: Session,
+  parent: Domain,
+  id: unknown,
+  name: string,
+  rel: NormalizedWriteRel,
+): Promise<NormalizedWriteRel> {
+  const tenants = comparedTenants(session, rel);
+  if (!tenants) return rel;
+  const engine = session.readEngine(parent);
+  const { rows } = await engine.all(
+    engine
+      .query()
+      .select(tenants.parent)
+      .where(Expr.eq(parent.primaryKey, id)),
+  );
+  const tenant = rows[0]?.[0];
+  if (tenant === undefined || tenant === null) {
+    throw new RepoError(
+      "query_rule_violation",
+      `the parent of ${name} has no ${tenants.parent}, so it relates no child`,
+      { relationship: name, field: tenants.parent },
+    );
+  }
+  return {
+    ...rel,
+    domain: rel.domain.withRequiredPredicate(Expr.eq(tenants.child, tenant)),
+  };
+}
+
+/**
  * Checks the tenant that a caller gave a new child, and returns the child as it
  * is written: a session's tenant is stored by the session, and another one is
  * refused. An unscoped session stores what the caller gave.
@@ -130,8 +195,9 @@ export class WrittenChildren {
   }
 }
 
-/** Refuses new children without a value that the association fixes and nothing else supplies. */
+/** Refuses new children without a value that the association asks for and nothing else supplies. */
 export function requireFixedFields(
+  session: Session,
   name: string,
   rel: NormalizedWriteRel,
   rows: readonly Readonly<Record<string, unknown>>[],
@@ -139,16 +205,20 @@ export function requireFixedFields(
   const { domain } = rel;
   const supplied = new Set([
     rel.childKey,
-    domain.tenantField,
-    domain.writeTenantScope?.field,
+    ...(session.unscoped
+      ? []
+      : [domain.tenantField, domain.writeTenantScope?.field]),
     ...Object.keys(domain.writes?.host_bound_fields ?? {}),
   ]);
-  for (const field of rel.fixed) {
+  const tenants = comparedTenants(session, rel);
+  for (const field of tenants ? [...rel.fixed, tenants.child] : rel.fixed) {
     if (supplied.has(field)) continue;
     if (rows.some((row) => !Object.hasOwn(row, field))) {
       throw new RepoError(
         REPO_ERROR_CODES.MISSING_REQUIRED_FIELD,
-        `a new child in ${name} needs ${field}, to which the association gives a fixed value`,
+        field === tenants?.child
+          ? `a new child in ${name} needs ${field}, which must be its parent's tenant`
+          : `a new child in ${name} needs ${field}, to which the association gives a fixed value`,
         { relationship: name, field },
       );
     }

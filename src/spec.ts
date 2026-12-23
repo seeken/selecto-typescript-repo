@@ -30,6 +30,11 @@ export interface NormalizedWriteRel {
    * query on the parent tells which rows it relates.
    */
   readonly joined: boolean;
+  /**
+   * The tenant columns of both domains, which are compared although the
+   * association names no scope keys. A session's own tenant limits both.
+   */
+  readonly tenants?: { readonly parent: string; readonly child: string };
   readonly allowedOps: readonly string[];
   readonly parentKey: string;
   readonly childKey: string;
@@ -117,10 +122,21 @@ function ownedByKey(
  * read, match and stored row of the child satisfies them.
  */
 function relatedDomain(
+  parent: Domain,
   child: Domain,
   association: Association | undefined,
-): Pick<NormalizedWriteRel, "domain" | "fixed" | "joined"> {
-  if (!association) return { domain: child, fixed: [], joined: false };
+): Pick<NormalizedWriteRel, "domain" | "fixed" | "joined" | "tenants"> {
+  if (!association) {
+    return {
+      domain: child,
+      fixed: [],
+      joined: false,
+      ...(parent.tenantField && child.tenantField
+        ? { tenants: { parent: parent.tenantField, child: child.tenantField } }
+        : {}),
+    };
+  }
+  const { sourceScopeKey, targetScopeKey, scopeInferred } = association;
   const conditions = Object.entries(association.where);
   // A list compares the field with another one.
   const fixed = conditions.filter(
@@ -142,8 +158,10 @@ function relatedDomain(
       fixed.length < conditions.length ||
       (association.conditions?.length ?? 0) > 0 ||
       association.through !== undefined ||
-      (association.sourceScopeKey !== undefined &&
-        association.scopeInferred !== true),
+      (sourceScopeKey !== undefined && scopeInferred !== true),
+    ...(scopeInferred && sourceScopeKey && targetScopeKey
+      ? { tenants: { parent: sourceScopeKey, child: targetScopeKey } }
+      : {}),
   };
 }
 
@@ -220,7 +238,7 @@ export function getWriteRelationships(
       childKey,
       identityFields,
       ...(maxItems === undefined ? {} : { maxItems }),
-      ...relatedDomain(childDomain, assoc),
+      ...relatedDomain(domain, childDomain, assoc),
     });
   }
   return out;
@@ -335,7 +353,7 @@ const ROW_KINDS: ReadonlySet<string> = new Set([
   "related_values",
 ]);
 
-function isAggregate(value: unknown): boolean {
+export function isAggregate(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(isAggregate);
   if (!(value instanceof Expression)) return false;
   if (AGGREGATE_KINDS.has(value.kind)) return true;

@@ -83,6 +83,7 @@ Sessions with a tenant used to read and write a domain without a tenant column u
 - Every output needs its own name. Two outputs of one name are refused with an error that names it; rename one with `.as(...)`.
 - Child collections are attached through the relationship's parent key, which is read but not returned when it is not selected. A grouped query has to group by that key, a `distinct` query has to select it, and an aggregate over all rows cannot have child collections.
 - Child collections hold the rows that the parent's association joins, including its `where`, `conditions`, scope keys and join table. Editable cones hold the same rows.
+- If both domains declare a `tenant_field`, a collection holds only children that have their parent's tenant. In an unscoped session the two columns are read to compare them, and are not returned unless they are selected. There, a grouped query with such a collection has to group by the parent's `tenant_field`, a `distinct` query has to select it, and an aggregate over all rows cannot have the collection.
 - `row()` and `cone()` fail when more than one row matches. `limit(1)` takes the first row instead.
 
 These refusals are a `RepoError` with the code `repo_invalid_argument`. Editable cones refuse `selectExpr`, `groupBy` and `distinct`.
@@ -96,7 +97,8 @@ A child also has to stay within the association that relates it to its parent:
 - An update or delete of a row that the association no longer joins is refused with `cardinality_mismatch` (409).
 - A new or changed row that is stored outside its conditions is refused with `query_rule_violation` (422), and the transaction is rolled back.
 - A new child gives the fixed values of the association's `where` itself. One without them is refused with `repo_missing_required_field` (422) before the first statement.
-- A new child may give its own tenant. A session with a tenant refuses another one than its own with `repo_scope_change_forbidden` (403). An unscoped session stores what it is given.
+- A new child may give its own tenant. A session with a tenant refuses another one than its own with `repo_scope_change_forbidden` (403). An unscoped session stores what it is given, if the rule below allows it.
+- If both domains declare a `tenant_field`, an unscoped session writes only children that have their parent's tenant. A new child then has to give it: one without it is refused with `repo_missing_required_field`, and one with another tenant, or whose parent has none, with `query_rule_violation`.
 - Compared fields, scope keys, a join table and a field that the child's domain does not declare are checked by a query on the parent, which the session must be allowed to read.
 
 On PostgreSQL 17 and later, two or more changes to one collection are sent as one `MERGE` when the result is the same as writing the rows one by one. A collection is written one row at a time when:

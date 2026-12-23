@@ -244,3 +244,242 @@ onEachBackend(
     }
   },
 );
+
+const AUTHORED = {
+  source_scope_key: "tenant_id",
+  target_scope_key: "tenant_id",
+};
+
+onEachBackend(
+  "a child collection of an unscoped session holds its parent's tenant only",
+  async ({ adapter }) => {
+    const every = createSession(adapter, { unscoped: true });
+    for (const [label, owner, related, extra] of [
+      ["paired by the domains", "id", "order_id", {}],
+      ["named by the association", "id", "order_id", AUTHORED],
+      ["a key that two tenants use", "number", "order_number", {}],
+    ] as const) {
+      const shared = owner === "number";
+      const document = ordersContract(owner, related, extra);
+      const want = shared ? ["own", "far other", ""] : ["own", "other", ""];
+      for (const joins of [true, false]) {
+        if (!joins) delete document.joins.items;
+        const query = repoOf(document).query(every).orderBy("id");
+        for (const fields of [
+          ["items.sku"],
+          ["tenant_id", "items.tenant_id", "items.sku"],
+        ]) {
+          const rows = await query.select(...fields).rows();
+          assert.deepEqual(rows.map(skus), want, label);
+          const cones = await query.select(...fields).cones();
+          assert.deepEqual(cones.map((cone) => skus(cone.data())), want, label);
+          // What is read to compare is not returned.
+          const chosen = fields.length > 1;
+          for (const row of [rows[0]!, cones[0]!.data()]) {
+            assert.equal(Object.hasOwn(row, "tenant_id"), chosen, label);
+            assert.equal(
+              Object.hasOwn((row.items as Rows)[0]!, "tenant_id"),
+              chosen,
+              label,
+            );
+          }
+        }
+      }
+    }
+    // Every level below is compared with its own parent.
+    const deep = await orders
+      .query(every)
+      .select("items.sku", "items.parts.name")
+      .findRow(1);
+    assert.deepEqual(
+      ((deep.items as Rows)[0]!.parts as Rows).map((part) => part.name),
+      ["x"],
+    );
+    // A session with a tenant reads what it read before.
+    const mine = createSession(adapter, { tenant: 7 });
+    assert.equal(
+      skus(await orders.query(mine).select("items.sku").findRow(1)),
+      "own",
+    );
+  },
+);
+
+onEachBackend(
+  "grouped rows with children name their tenant in an unscoped session",
+  async (backend) => {
+    const { adapter } = backend;
+    const every = orders.query(createSession(adapter, { unscoped: true }));
+    const mine = orders.query(createSession(adapter, { tenant: 7 }));
+    const invalid = ["repo_invalid_argument", 400] as const;
+    await refused(
+      backend,
+      () => every.select("id", "items.sku").groupBy("id").rows(),
+      ...invalid,
+      "grouped",
+    );
+    await refused(
+      backend,
+      () => every.select("id", "items.sku").distinct().rows(),
+      ...invalid,
+      "distinct",
+    );
+    await refused(
+      backend,
+      () =>
+        every.select("id", "items.sku").selectExpr(Expr.count().as("n")).rows(),
+      ...invalid,
+      "aggregated",
+    );
+    const fields = ["id", "tenant_id", "items.sku"];
+    for (const query of [
+      every.select(...fields).groupBy("id", "tenant_id"),
+      every.select(...fields).distinct(),
+    ])
+      assert.deepEqual((await query.orderBy("id").rows()).map(skus), [
+        "own",
+        "other",
+        "",
+      ]);
+    assert.deepEqual(
+      (await mine.select("id", "items.sku").groupBy("id").rows()).map(skus),
+      ["own"],
+    );
+  },
+);
+
+onEachBackend(
+  "an unscoped session writes children of the parent's tenant only",
+  async (backend) => {
+    const { adapter, all } = backend;
+    const every = createSession(adapter, { unscoped: true });
+    const violation = ["query_rule_violation", 422] as const;
+    for (const extra of [{}, AUTHORED]) {
+      const repo = repoOf(ordersContract("id", "order_id", extra));
+      const cone = (id = 1) =>
+        repo.query(every).select("number", "items.sku").findCone(id);
+      for (const root of [{}, { number: "changed" }]) {
+        const loaded = await cone();
+        const update = (items: Doc) => () => loaded.update({ ...root, items });
+        for (const tenant_id of [8, null])
+          await refused(
+            backend,
+            update({ create: [{ id: 40, sku: "new", tenant_id }] }),
+            ...violation,
+            `create with tenant ${tenant_id}`,
+          );
+        for (const change of [
+          { update: [{ id: 2, sku: "taken" }] },
+          { delete: [{ id: 2 }] },
+        ])
+          await refused(
+            backend,
+            update(change),
+            "repo_unknown_child_identity",
+            409,
+            "a child of another tenant",
+          );
+      }
+      // Two rows of one MERGE are held to it as well.
+      await refused(
+        backend,
+        async () =>
+          (await cone()).update({
+            items: {
+              create: [
+                { id: 40, sku: "a", tenant_id: 7 },
+                { id: 41, sku: "b", tenant_id: 8 },
+              ],
+            },
+          }),
+        ...violation,
+        "one of two",
+      );
+      for (const tenant_id of [7, null])
+        await refused(
+          backend,
+          () =>
+            repo.createCone(every, {
+              id: 40,
+              tenant_id: 8,
+              number: "n",
+              items: [{ id: 40, sku: "new", tenant_id }],
+            }),
+          ...violation,
+          `createCone with tenant ${tenant_id}`,
+        );
+      // A parent without a tenant relates no child.
+      await refused(
+        backend,
+        async () =>
+          (await cone(3)).update({
+            items: { create: [{ id: 40, sku: "new", tenant_id: 7 }] },
+          }),
+        ...violation,
+        "a parent without a tenant",
+      );
+    }
+
+    const without = [{ id: 40, sku: "new" }];
+    const missing = ["repo_missing_required_field", 422] as const;
+    const loaded = await orders
+      .query(every)
+      .select("number", "items.sku")
+      .findCone(1);
+    await refused(
+      backend,
+      () => loaded.update({ items: { create: without } }),
+      ...missing,
+      "update without a tenant",
+    );
+    await refused(
+      backend,
+      () =>
+        orders.createCone(every, {
+          id: 40,
+          tenant_id: 8,
+          number: "n",
+          items: without,
+        }),
+      ...missing,
+      "createCone without a tenant",
+    );
+
+    // A child that moved to another tenant after the cone was loaded.
+    await all("UPDATE items SET tenant_id = 8 WHERE id = 1");
+    for (const change of [
+      { update: [{ id: 1, sku: "late" }] },
+      { delete: [{ id: 1 }] },
+    ])
+      await refused(
+        backend,
+        () => loaded.update({ items: change }),
+        "cardinality_mismatch",
+        409,
+        "a moved child",
+      );
+    await all("UPDATE items SET tenant_id = 7 WHERE id = 1");
+
+    const changed = await loaded.update({
+      items: {
+        create: [{ id: 40, sku: "new", tenant_id: 7 }],
+        update: [{ id: 1, sku: "mine" }],
+      },
+    });
+    assert.equal(skus(changed.data()), "mine new");
+    const made = await orders.createCone(
+      every,
+      {
+        id: 40,
+        tenant_id: 8,
+        number: "n",
+        items: [{ id: 41, sku: "eight", tenant_id: 8 }],
+      },
+      ["number", "items.sku"],
+    );
+    assert.equal(skus(made.data()), "eight");
+    const plan = made.prepareUpdate({
+      items: { create: [{ id: 42, sku: "p", tenant_id: 8 }] },
+    });
+    assert.equal((await plan.preview()).statements.length, 2);
+  },
+);

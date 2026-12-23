@@ -22,7 +22,12 @@ import {
   planMerge,
   type MergeAdapter,
 } from "./merge.js";
-import { WrittenChildren, requireFixedFields } from "./related.js";
+import {
+  WrittenChildren,
+  needsJoin,
+  requireFixedFields,
+  withParentTenant,
+} from "./related.js";
 import type { Cone } from "./repo.js";
 import {
   admitRead,
@@ -74,7 +79,7 @@ function childCommands(
           relation,
           assignments: { ...row, [cs.childKey]: parentKeyVal },
           expectedCount: 1,
-          ...(cs.rel.joined ? { metadata: { returning: [childPk] } } : {}),
+          ...(needsJoin(cone.session, cs.rel) ? { metadata: { returning: [childPk] } } : {}),
         }),
     ),
     changes: [
@@ -110,7 +115,18 @@ async function* childSteps(
   const adapter = await mergeAdapter(session.adapter);
   for (const relName of Object.keys(diff.children).sort()) {
     const cs = cone.spec.children.get(relName)!;
-    const engine = childWriteEngine(session, cone.spec.domain, cs.rel);
+    const joined = needsJoin(session, cs.rel);
+    const engine = childWriteEngine(
+      session,
+      cone.spec.domain,
+      await withParentTenant(
+        session,
+        cone.spec.domain,
+        cone.id,
+        relName,
+        cs.rel,
+      ),
+    );
     const { inserts, changes } = childCommands(
       cone,
       cs,
@@ -123,7 +139,7 @@ async function* childSteps(
       inserts.length > 1 ? [inserts, changes] : [[...inserts, ...changes]];
     for (const commands of groups) {
       const merge =
-        adapter && !cs.rel.joined
+        adapter && !joined
           ? await planMerge(adapter, engine, commands)
           : undefined;
       if (merge) {
@@ -314,8 +330,8 @@ export class ConePlan {
     for (const name of Object.keys(this.diff.children)) {
       const { rel } = spec.children.get(name)!;
       childWriteEngine(session, spec.domain, rel);
-      requireFixedFields(name, rel, this.diff.children[name]!.create);
-      if (rel.joined) admitRead(session, spec.domain);
+      requireFixedFields(session, name, rel, this.diff.children[name]!.create);
+      if (needsJoin(session, rel)) admitRead(session, spec.domain);
     }
 
     return session.transaction(async (txSession) => {
@@ -379,7 +395,7 @@ export class ConePlan {
       }
 
       const joined = Object.entries(this.diff.children)
-        .filter(([name]) => spec.children.get(name)!.rel.joined)
+        .filter(([name]) => needsJoin(session, spec.children.get(name)!.rel))
         .map(([name, delta]) => {
           const { rel, parentKey, spec: child } = spec.children.get(name)!;
           return {

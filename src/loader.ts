@@ -4,7 +4,8 @@ import {
   type Order,
   type QueryResult,
 } from "@selecto/typescript";
-import { loadRelatedPairs } from "./related.js";
+import { REPO_ERROR_CODES, RepoError } from "./errors.js";
+import { loadRelatedPairs, needsJoin, readTenants } from "./related.js";
 import {
   admitReads,
   holdsChildren,
@@ -14,6 +15,7 @@ import {
 } from "./session.js";
 import {
   checkOutputNames,
+  isAggregate,
   type QueryMode,
   type RimSpec,
   type Spec,
@@ -51,7 +53,16 @@ export async function loadTree(
   queryOpts: LoadQueryOptions = {},
 ): Promise<{ rows: Record<string, unknown>[]; meta: LoadMeta }> {
   admitReads(session, spec);
-  return loadLevel(session, spec, mode, queryOpts, [], false);
+  const { rows, meta } = await loadLevel(
+    session,
+    spec,
+    mode,
+    queryOpts,
+    [],
+    false,
+    [],
+  );
+  return { rows, meta };
 }
 
 async function loadLevel(
@@ -61,7 +72,14 @@ async function loadLevel(
   queryOpts: LoadQueryOptions,
   extraPreds: readonly Expression[],
   held: boolean,
-): Promise<{ rows: Record<string, unknown>[]; meta: LoadMeta }> {
+  compared: readonly string[],
+): Promise<{
+  rows: Record<string, unknown>[];
+  /** The `compared` fields of each row that the selection does not have. */
+  links: Record<string, unknown>[];
+  meta: LoadMeta;
+}> {
+  const linkFields = levelLinks(session, spec, queryOpts, compared);
   // In read-only mode, run on the read-only Engine so GROUP BY, aggregates, and
   // LEFT JOIN rims run in a single SQL query with zero revision overhead.
   // In cone mode, query pure root fields on the revision-tracked Engine first
@@ -90,7 +108,7 @@ async function loadLevel(
     slots.push({});
   }
 
-  for (const field of spec.linkFields) {
+  for (const field of linkFields) {
     selectItems.push(field);
     slots.push({ linkField: field });
   }
@@ -177,15 +195,16 @@ async function loadLevel(
     : [];
 
   if (rows.length === 0 || spec.children.size === 0) {
-    return { rows, meta: { rootRevisions, childRevisions } };
+    return { rows, links, meta: { rootRevisions, childRevisions } };
   }
 
+  const parentValue = (index: number, field: string): unknown =>
+    (linkFields.includes(field) ? links : rows)[index]![field];
   const childNames = [...spec.children.keys()].sort();
   for (const relName of childNames) {
     const cs = spec.children.get(relName)!;
-    const parentKeys = (
-      spec.linkFields.includes(cs.parentKey) ? links : rows
-    ).map((row) => row[cs.parentKey]);
+    const tenants = readTenants(session, cs.rel);
+    const parentKeys = rows.map((_, i) => parentValue(i, cs.parentKey));
     const parentIds: unknown[] = [];
     const seen = new Set<string>();
     for (const pv of parentKeys) {
@@ -212,9 +231,10 @@ async function loadLevel(
       },
       [Expr.in(cs.childKey, ...parentIds)],
       holdsChildren(session, spec.domain, held, cs.rel),
+      tenants ? [tenants.child] : [],
     );
     const related =
-      cs.rel.joined && childRes.rows.length > 0
+      needsJoin(session, cs.rel) && childRes.rows.length > 0
         ? await loadRelatedPairs(
             session,
             spec.domain,
@@ -225,6 +245,14 @@ async function loadLevel(
           )
         : undefined;
 
+    // Children are grouped by their parent's key and, where it is compared, tenant.
+    const groupKey = (key: unknown, tenant: unknown): string =>
+      tenants
+        ? JSON.stringify([
+            canonicalId(key),
+            tenant === null ? null : canonicalId(tenant),
+          ])
+        : canonicalId(key);
     const grouped = new Map<string, Record<string, unknown>[]>();
     const groupedRevs = new Map<string, Record<string, string>>();
 
@@ -232,7 +260,11 @@ async function loadLevel(
       const cr = childRes.rows[idx]!;
       if (related && !related.has(cr[cs.childKey], cr[cs.spec.primaryKey]))
         continue;
-      const fkKey = canonicalId(cr[cs.childKey]);
+      const tenant = tenants
+        ? (childRes.links[idx]![tenants.child] ?? cr[tenants.child] ?? null)
+        : undefined;
+      if (tenant === null) continue;
+      const fkKey = groupKey(cr[cs.childKey], tenant);
       let bucket = grouped.get(fkKey);
       if (!bucket) {
         bucket = [];
@@ -255,7 +287,10 @@ async function loadLevel(
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]!;
-      const pKey = canonicalId(parentKeys[i]);
+      const pKey = groupKey(
+        parentKeys[i],
+        tenants ? parentValue(i, tenants.parent) : undefined,
+      );
       row[relName] = grouped.get(pKey) ?? [];
       if (mode === "cone") {
         const revMap = groupedRevs.get(pKey);
@@ -266,7 +301,34 @@ async function loadLevel(
     }
   }
 
-  return { rows, meta: { rootRevisions, childRevisions } };
+  return { rows, links, meta: { rootRevisions, childRevisions } };
+}
+
+/** The fields that a level reads besides its selection, to attach children to their parents. */
+function levelLinks(
+  session: Session,
+  spec: Spec,
+  { groupBy = [] }: LoadQueryOptions,
+  compared: readonly string[],
+): readonly string[] {
+  const links = new Set([...spec.linkFields, ...compared]);
+  for (const { name, rel } of spec.children.values()) {
+    const field = readTenants(session, rel)?.parent;
+    if (field === undefined) continue;
+    const missing =
+      groupBy.length > 0
+        ? !groupBy.includes(field)
+        : spec.rawSelects.some(isAggregate) && !spec.rootFields.includes(field);
+    if (missing) {
+      throw new RepoError(
+        REPO_ERROR_CODES.INVALID_ARGUMENT,
+        `child collection ${name} needs one row per ${field} in an unscoped session; select ${field}, and group by it where the query is grouped`,
+        { relationship: name, field, reason: "child_parent_tenant" },
+      );
+    }
+    links.add(field);
+  }
+  return [...links].filter((field) => !spec.rootFields.includes(field));
 }
 
 function outputName(result: QueryResult, index: number): string {
