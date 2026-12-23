@@ -4,6 +4,7 @@ export const REPO_ERROR_CODES = Object.freeze({
   RECORD_NOT_FOUND: "repo_record_not_found",
   MULTIPLE_MATCHES: "repo_multiple_matches",
   MISSING_TENANT: "repo_missing_tenant",
+  MISSING_TENANT_SCOPE: "missing_tenant_scope",
   CHILD_OMITTED: "repo_child_omitted",
   DUPLICATE_IDENTITY: "repo_duplicate_identity",
   UNKNOWN_CHILD_IDENTITY: "repo_unknown_child_identity",
@@ -99,7 +100,7 @@ export function httpStatusForError(error: unknown): number {
     case REPO_ERROR_CODES.PARENT_REASSIGNMENT_FORBIDDEN:
     case REPO_ERROR_CODES.MISSING_TENANT:
     case REPO_ERROR_CODES.HOST_BOUND_FIELD:
-    case "missing_tenant_scope":
+    case REPO_ERROR_CODES.MISSING_TENANT_SCOPE:
     case "tenant_mismatch":
       return 403;
     case REPO_ERROR_CODES.IDENTITY_CHANGE:

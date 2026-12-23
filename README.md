@@ -7,6 +7,41 @@ Governed repository and editable **cone** layer for [`@selecto/typescript`](http
 - **Read-only (`rows()`, `row()`, `findRow(id)`):** Returns plain nested objects (apex fields + nested read-only rims collapsed to `null` on NULL foreign keys + batched `IN` child arrays) with zero cone mutation overhead. Supports `selectExpr`, `groupBy`, `distinct`, and arbitrary filters; see [Read-only rows](#read-only-rows).
 - **Editable cones (`cones()`, `cone()`, `findCone(id)`, `createCone(attrs, reloadFields?)`):** Returns `Cone` handles carrying an immutable baseline snapshot, opaque `rowRevision` tokens for optimistic concurrency, and an explicit selection write boundary. Rims stay read-only, omitted children fail closed (`repo_child_omitted`) unless `allowDelete: true` or explicit `{ create, update, delete }` deltas are supplied, and child-only updates verify/lock the parent without issuing a parent `UPDATE` (so parent `BEFORE UPDATE` triggers never fire).
 
+## Tenants
+
+A session has a tenant (`{ tenant: 7 }`), or says that it has none (`{ unscoped: true }`). With a tenant, every domain that a query or write uses must declare the column that holds it, `source.tenant_field` or `writes.scope.tenant`. Any other domain is refused with `missing_tenant_scope` (HTTP 403) before the first statement. This holds for every read of a repository, for `createCone`, `Session.engine` and `Session.readEngine`, and for the domain of each selected child collection. There is one exception, below. A to-one relation is part of its root's domain: its rows are limited if its schema declares a tenant field.
+
+A child collection without a tenant column may be read and written with its parent if the parent's rows are limited to the tenant and own the children. Reads allow this at any depth:
+
+```json
+"relationships": {"notes": {"ownership": "owned", "parent_key": "id", "child_key": "order_id", "cardinality": "many", "writable": true, "domain": {}}}
+```
+
+- `ownership` is `owned`, `child_key` is declared, and the association, if there is one, uses the same keys without a join table.
+- `parent_key` is the parent's primary key, or a field that is an upsert conflict target by itself. Two tenants' parents could share any other key, and so their children.
+- The parent declares its tenant column, or is held in the same way by its own parent and is not marked `writes.scope.shared`.
+
+A child that declares a tenant column is limited by that column as well. The rows are reached only through the parents that the query returned; the child's domain is still refused on its own.
+
+For any other domain without a tenant column:
+
+- If its rows belong to tenants, declare the column.
+- If all tenants share the table, read it with an unscoped session. An unscoped session limits no domain, so keep it apart from the session that reads tenants' rows:
+
+```ts
+const mine = createSession(adapter, { tenant: 7 });
+const lookups = createSession(adapter, { unscoped: true });
+
+const rows = await orders.query(mine).select("number", "items.sku").rows();
+const names = await currencies.query(lookups).select("code", "name").rows();
+```
+
+- To write a shared table with a tenant, declare `"writes": {"scope": {"shared": true}}` in its domain. `createCone` then returns the stored root fields from the write itself, without child collections, to-one relations or a row revision, because the session may not read the table. If the domain declares `row_revision`, an update of that cone needs `ifMatch`.
+
+### Migrating
+
+Sessions with a tenant used to read and write a domain without a tenant column unlimited. For each domain that `missing_tenant_scope` names, choose one of the three ways above. A relationship without `ownership` counts as not owned here.
+
 ## Read-only rows
 
 - The primary key is added to a selection of fields. It is not added when the query has a `selectExpr`, a `groupBy` or `distinct`.

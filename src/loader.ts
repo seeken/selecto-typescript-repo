@@ -4,7 +4,13 @@ import {
   type Order,
   type QueryResult,
 } from "@selecto/typescript";
-import type { Session } from "./session.js";
+import {
+  admitReads,
+  holdsChildren,
+  levelEngine,
+  readOnlyDomain,
+  type Session,
+} from "./session.js";
 import {
   checkOutputNames,
   type QueryMode,
@@ -42,7 +48,8 @@ export async function loadTree(
   mode: QueryMode,
   queryOpts: LoadQueryOptions = {},
 ): Promise<{ rows: Record<string, unknown>[]; meta: LoadMeta }> {
-  return loadLevel(session, spec, mode, queryOpts, []);
+  admitReads(session, spec);
+  return loadLevel(session, spec, mode, queryOpts, [], false);
 }
 
 async function loadLevel(
@@ -51,6 +58,7 @@ async function loadLevel(
   mode: QueryMode,
   queryOpts: LoadQueryOptions,
   extraPreds: readonly Expression[],
+  held: boolean,
 ): Promise<{ rows: Record<string, unknown>[]; meta: LoadMeta }> {
   // In read-only mode, run on the read-only Engine so GROUP BY, aggregates, and
   // LEFT JOIN rims run in a single SQL query with zero revision overhead.
@@ -58,10 +66,11 @@ async function loadLevel(
   // (so selecto-typescript attaches exact `rowRevisions`), then hydrate rims in
   // one batched IN query if any rims were selected.
   const useTwoStepRims = mode === "cone" && spec.rims.size > 0;
-  const engine =
-    mode === "cone"
-      ? session.engine(spec.domain)
-      : session.readEngine(spec.domain);
+  const engine = levelEngine(
+    session,
+    mode === "cone" ? spec.domain : readOnlyDomain(spec.domain),
+    held,
+  );
 
   let sq = engine.query();
   const selectItems: (string | Expression)[] = [];
@@ -158,7 +167,7 @@ async function loadLevel(
 
   // Hydrate rims in one batched query for cone mode.
   if (useTwoStepRims && rows.length > 0) {
-    await hydrateConeRims(session, spec, rows);
+    await hydrateConeRims(session, spec, rows, held);
   }
 
   const rootRevisions: readonly string[] = result.rowRevisions
@@ -200,6 +209,7 @@ async function loadLevel(
         orderBy: [{ field: cs.spec.primaryKey, direction: "asc" }],
       },
       [Expr.in(cs.childKey, ...parentIds)],
+      holdsChildren(session, spec.domain, held, cs.rel),
     );
 
     const grouped = new Map<string, Record<string, unknown>[]>();
@@ -252,6 +262,7 @@ async function hydrateConeRims(
   session: Session,
   spec: Spec,
   rows: Record<string, unknown>[],
+  held: boolean,
 ): Promise<void> {
   const pk = spec.primaryKey;
   const ids: unknown[] = [];
@@ -267,7 +278,7 @@ async function hydrateConeRims(
   }
   if (ids.length === 0) return;
 
-  const rimEngine = session.readEngine(spec.domain);
+  const rimEngine = levelEngine(session, readOnlyDomain(spec.domain), held);
   const selectItems: (string | Expression)[] = [pk];
   const slots: ProjectionSlot[] = [{ rootField: pk }];
   collectRimSlots("", [], spec.rims, selectItems, slots);

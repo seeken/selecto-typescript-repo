@@ -2,7 +2,9 @@ import {
   Expr,
   WriteCommand,
   type Engine,
+  type Expression,
   type Statement,
+  type WriteResult,
 } from "@selecto/typescript";
 import type { CompiledDeltaMerge } from "@selecto/typescript/postgresql";
 import {
@@ -20,8 +22,14 @@ import {
   type MergeAdapter,
 } from "./merge.js";
 import type { Cone } from "./repo.js";
-import type { Session } from "./session.js";
-import type { ChildSpec } from "./spec.js";
+import {
+  canRead,
+  childWriteEngine,
+  holdsChildren,
+  writeEngine,
+  type Session,
+} from "./session.js";
+import type { ChildSpec, Spec } from "./spec.js";
 
 export interface PreviewStatement {
   readonly kind: "anchor" | "merge" | "update" | "insert" | "delete";
@@ -97,7 +105,7 @@ async function* childSteps(
   const adapter = await mergeAdapter(session.adapter);
   for (const relName of Object.keys(diff.children).sort()) {
     const cs = cone.spec.children.get(relName)!;
-    const engine = session.engine(cs.domain);
+    const engine = childWriteEngine(session, cone.spec.domain, cs.rel);
     const { inserts, changes } = childCommands(
       cone,
       cs,
@@ -134,6 +142,29 @@ async function executeMerge(
     if (!mergeRetryable(error)) throw error;
     for (const command of commands) await engine.executeWrite(command);
   }
+}
+
+/**
+ * The root row of a cone. Where only the parent's key limits the children to the
+ * tenant, the row must still have the key that they are written with: since the
+ * cone was loaded, that key may have gone to a row of another tenant.
+ */
+function rootRow(cone: Cone, diff: DiffResult): Expression {
+  const { spec, session, original } = cone;
+  const keys = new Set(
+    Object.keys(diff.children)
+      .map((name) => spec.children.get(name)!)
+      .filter(({ rel }) => holdsChildren(session, spec.domain, false, rel))
+      .map(({ parentKey }) => parentKey)
+      .filter((key) => key !== spec.primaryKey),
+  );
+  const identity = Expr.eq(spec.primaryKey, cone.id);
+  return keys.size === 0
+    ? identity
+    : Expr.all(
+        identity,
+        ...[...keys].map((key) => Expr.eq(key, original[key])),
+      );
 }
 
 export interface ConePreview {
@@ -189,15 +220,16 @@ export class ConePlan {
     }
 
     const statements: PreviewStatement[] = [];
-    const rootEngine = this.cone.session.engine(this.cone.spec.domain);
+    const rootEngine = writeEngine(this.cone.session, this.cone.spec.domain);
     const pk = this.cone.spec.primaryKey;
+    const row = rootRow(this.cone, this.diff);
 
     if (this.usesAnchor) {
       const readEngine = this.cone.session.readEngine(this.cone.spec.domain);
       const anchorStmt = await compileAnchorStatement(
         readEngine,
         pk,
-        this.cone.id,
+        row,
       );
       statements.push({
         kind: "anchor",
@@ -210,7 +242,7 @@ export class ConePlan {
         operation: "update",
         relation,
         assignments: this.diff.rootSet,
-        predicate: Expr.eq(pk, this.cone.id),
+        predicate: row,
         expectedCount: 1,
         metadata: this.#revisionToken
           ? { row_revision: this.#revisionToken }
@@ -262,9 +294,17 @@ export class ConePlan {
 
     const pk = this.cone.spec.primaryKey;
     const revToken = this.#revisionToken;
+    const { session, spec } = this.cone;
+    const row = rootRow(this.cone, this.diff);
+    const readable = canRead(session, spec.domain);
+    // What the session may not write is refused before the first statement.
+    writeEngine(session, spec.domain);
+    for (const name of Object.keys(this.diff.children)) {
+      childWriteEngine(session, spec.domain, spec.children.get(name)!.rel);
+    }
 
-    return this.cone.session.transaction(async (txSession) => {
-      const rootEngine = txSession.engine(this.cone.spec.domain);
+    return session.transaction(async (txSession) => {
+      const rootEngine = writeEngine(txSession, spec.domain);
 
       if (this.usesAnchor) {
         // 1. Acquire row lock on PostgreSQL (FOR SHARE) via the read-only engine
@@ -275,7 +315,7 @@ export class ConePlan {
             lockEngine
               .query()
               .select(pk)
-              .where(Expr.eq(pk, this.cone.id))
+              .where(row)
               .forShare(),
           );
           if (lockRes.rows.length !== 1) {
@@ -288,7 +328,7 @@ export class ConePlan {
         }
         // 2. Verify live root identity and cryptographic rowRevision inside the transaction.
         const anchorRes = await rootEngine.all(
-          rootEngine.query().select(pk).where(Expr.eq(pk, this.cone.id)),
+          rootEngine.query().select(pk).where(row),
         );
         if (anchorRes.rows.length !== 1) {
           throw new RepoError(
@@ -310,11 +350,17 @@ export class ConePlan {
           operation: "update",
           relation: this.cone.spec.domain.table,
           assignments: this.diff.rootSet,
-          predicate: Expr.eq(pk, this.cone.id),
+          predicate: row,
           expectedCount: 1,
-          metadata: revToken ? { row_revision: revToken } : {},
+          metadata: {
+            ...(revToken ? { row_revision: revToken } : {}),
+            ...(readable ? {} : { returning: [...spec.rootFields] }),
+          },
         });
-        await rootEngine.executeWrite(cmd);
+        const written = await rootEngine.executeWrite(cmd);
+        if (!readable) {
+          return this.cone.withReloaded(writtenRow(spec, written), "", {});
+        }
       }
 
       for await (const step of childSteps(txSession, this.cone, this.diff)) {
@@ -352,7 +398,40 @@ export function prepareConeUpdate(
     Object.keys(diff.rootSet).length === 0 &&
     Object.keys(diff.children).length > 0;
   const revisionToken = opts.ifMatch || cone.rowRevision;
+  const { domain } = cone.spec;
+  if (
+    !diff.noOp &&
+    !revisionToken &&
+    !canRead(cone.session, domain) &&
+    domain.writes?.row_revision !== undefined
+  ) {
+    // The session could not read the revision that other cones carry.
+    throw new RepoError(
+      REPO_ERROR_CODES.ROW_REVISION_REQUIRED,
+      `the session may not read ${domain.name}, so its cone has no row revision: pass ifMatch`,
+      { domain: domain.name },
+    );
+  }
   return new ConePlan(cone, diff, usesAnchor, revisionToken);
+}
+
+/** The root fields that a write returned, for a table that the session may write and not read. */
+export function writtenRow(
+  spec: Spec,
+  result: WriteResult,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    spec.rootFields.map((field) => {
+      if (!result.values || !Object.hasOwn(result.values, field)) {
+        throw new RepoError(
+          REPO_ERROR_CODES.RECORD_NOT_FOUND,
+          `the write did not return ${field}`,
+          { domain: spec.domain.name, field },
+        );
+      }
+      return [field, result.values[field]];
+    }),
+  );
 }
 
 function extractPreview(raw: Readonly<Record<string, unknown>>): {
@@ -376,9 +455,9 @@ function supportsForShare(session: Cone["session"]): boolean {
 async function compileAnchorStatement(
   engine: ReturnType<Cone["session"]["engine"]>,
   pk: string,
-  id: unknown,
+  row: Expression,
 ): Promise<Statement> {
-  const q = engine.query().select(pk).where(Expr.eq(pk, id));
+  const q = engine.query().select(pk).where(row);
   try {
     return await engine.compile(q.forShare());
   } catch {

@@ -19,6 +19,8 @@ export interface NormalizedWriteRel {
   readonly writable: boolean;
   readonly cardinality: "one" | "many";
   readonly ownership: string;
+  /** Each child row belongs to one parent row, by the key the relationship declares. */
+  readonly owned: boolean;
   readonly allowedOps: readonly string[];
   readonly parentKey: string;
   readonly childKey: string;
@@ -60,6 +62,45 @@ export interface SpecQueryInput {
 
 export interface ChildDomainRegistry {
   readonly childDomains?: Readonly<Record<string, Domain>>;
+}
+
+/**
+ * Whether a relationship owns its children by a declared key that names one
+ * parent row, and the association goes by the same key.
+ */
+function ownedByKey(
+  parent: Domain,
+  rel: Record<string, unknown>,
+  association: Association | undefined,
+): boolean {
+  const declared = (...names: string[]): string | undefined =>
+    names
+      .map((name) => rel[name])
+      .find((key): key is string => typeof key === "string" && key !== "");
+  const parentKey = declared("parent_key", "parentKey") ?? parent.primaryKey;
+  const childKey = declared("child_key", "childKey", "foreign_key");
+  if (
+    rel.ownership !== "owned" ||
+    childKey === undefined ||
+    (association !== undefined &&
+      (association.through !== undefined ||
+        association.ownerKey !== parentKey ||
+        association.relatedKey !== childKey))
+  )
+    return false;
+  // A key that several parents may have would mix their children.
+  const upsert = asRecord(asRecord(parent.writes?.operations)?.upsert);
+  const targets = upsert?.conflict_targets;
+  return (
+    parentKey === parent.primaryKey ||
+    (Array.isArray(targets) &&
+      targets.some(
+        (target) =>
+          Array.isArray(target) &&
+          target.length === 1 &&
+          target[0] === parentKey,
+      ))
+  );
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -129,6 +170,7 @@ export function getWriteRelationships(
       writable: rec.writable === true || rec.enabled === true,
       cardinality: rec.cardinality === "one" ? "one" : "many",
       ownership: typeof rec.ownership === "string" ? rec.ownership : "owned",
+      owned: ownedByKey(domain, rec, assoc),
       allowedOps,
       parentKey,
       childKey,

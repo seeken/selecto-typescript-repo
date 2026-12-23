@@ -7,8 +7,15 @@ import {
 import { deepClone, type RepoPolicy, type UpdateOptions } from "./diff.js";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
 import { loadTree } from "./loader.js";
-import { ConePlan, prepareConeUpdate } from "./plan.js";
-import type { Session } from "./session.js";
+import { ConePlan, prepareConeUpdate, writtenRow } from "./plan.js";
+import {
+  admitReads,
+  canRead,
+  childWriteEngine,
+  holdsChildren,
+  writeEngine,
+  type Session,
+} from "./session.js";
 import { buildSpec, getWriteRelationships, type Spec } from "./spec.js";
 import { checkValues } from "./value.js";
 
@@ -77,6 +84,18 @@ export class Cone {
   ): Promise<Cone> {
     const plan = this.prepareUpdate(proposed, opts);
     return plan.execute();
+  }
+
+  inSession(session: Session): Cone {
+    return new Cone({
+      repo: this.repo,
+      session,
+      spec: this.spec,
+      id: this.id,
+      rowRevision: this.rowRevision,
+      childRevisions: this.childRevisions,
+      data: this.#data,
+    });
   }
 
   withReloaded(
@@ -336,6 +355,10 @@ export class Repo {
   /**
    * Inserts a root record and optional owned child collections atomically in
    * one transaction, then reloads the newly created record as an editable Cone.
+   *
+   * A session with a tenant may write a table that all tenants share
+   * (`writes.scope.shared`), but not read it. The cone then holds the stored values
+   * of the root's `reloadFields` as the write returned them, and no row revision.
    */
   async createCone(
     session: Session,
@@ -424,15 +447,43 @@ export class Repo {
 
     checkValues(this.domain, rootAttrs);
 
-    return session.transaction(async (txSession) => {
-      const rootEngine = txSession.engine(this.domain);
+    // What cannot be written or read back is refused before the first statement.
+    writeEngine(session, this.domain);
+    const childKeys = new Set<string>();
+    for (const { relName } of nestedCreates) {
+      const rel = writeRels.get(relName)!;
+      childWriteEngine(session, this.domain, rel);
+      if (holdsChildren(session, this.domain, false, rel))
+        childKeys.add(rel.parentKey);
+    }
+    const spec = buildSpec(
+      this.domain,
+      {
+        selected: reloadFields ?? [],
+        selectExprs: [],
+        predicates: [],
+        groupBy: [],
+        distinct: false,
+      },
+      "cone",
+      this.policy,
+    );
+    const reload =
+      canRead(session, this.domain) || spec.rims.size + spec.children.size > 0;
+    if (reload) admitReads(session, spec);
+    const returning = reload
+      ? [...new Set([pk, ...childKeys])]
+      : [...new Set([...spec.rootFields, ...childKeys])];
+
+    const cone = await session.transaction(async (txSession) => {
+      const rootEngine = writeEngine(txSession, this.domain);
       const res = await rootEngine.executeWrite(
         new WriteCommand({
           operation: "insert",
           relation: this.domain.table,
           assignments: rootAttrs,
           expectedCount: 1,
-          metadata: { returning: [pk] },
+          metadata: { returning },
         }),
       );
       const newId = res.values?.[pk] ?? rootAttrs[pk];
@@ -446,9 +497,21 @@ export class Repo {
 
       for (const { relName, items } of nestedCreates) {
         const rel = writeRels.get(relName)!;
-        const childEngine = txSession.engine(rel.domain);
+        const childEngine = childWriteEngine(txSession, this.domain, rel);
         const parentKeyVal =
-          rel.parentKey === pk ? newId : rootAttrs[rel.parentKey];
+          rel.parentKey === pk
+            ? newId
+            : (res.values?.[rel.parentKey] ?? rootAttrs[rel.parentKey]);
+        if (
+          childKeys.has(rel.parentKey) &&
+          (parentKeyVal === undefined || parentKeyVal === null)
+        ) {
+          throw new RepoError(
+            REPO_ERROR_CODES.INVALID_IDENTITY,
+            `${relName} needs a value of ${rel.parentKey}`,
+            { domain: this.domain.name, relationship: relName },
+          );
+        }
         for (const item of items) {
           await childEngine.executeWrite(
             new WriteCommand({
@@ -461,12 +524,25 @@ export class Repo {
         }
       }
 
+      if (!reload) {
+        return new Cone({
+          repo: this,
+          session: txSession,
+          spec,
+          id: newId,
+          rowRevision: "",
+          childRevisions: {},
+          data: writtenRow(spec, res),
+        });
+      }
       let q = this.query(txSession);
       if (reloadFields && reloadFields.length > 0) {
         q = q.select(...reloadFields);
       }
       return q.findCone(newId);
     });
+    // The transaction is over: an update of this cone needs one of its own.
+    return cone.inSession(session);
   }
 }
 

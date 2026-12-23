@@ -3,12 +3,15 @@ import {
   Engine,
   type Adapter,
   type AssociationInput,
+  type DomainInput,
   type TransactionOptions,
   type TrustedScope,
 } from "@selecto/typescript";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
+import type { NormalizedWriteRel, Spec } from "./spec.js";
 
 const READ_ONLY_DOMAINS = new WeakMap<Domain, Domain>();
+const HELD_DOMAINS = new WeakMap<Domain, Domain>();
 
 /**
  * Returns a cached read-only copy of `domain` without `writes.row_revision`.
@@ -26,29 +29,79 @@ export function readOnlyDomain(domain: Domain): Domain {
   const cached = READ_ONLY_DOMAINS.get(domain);
   if (cached) return cached;
 
-  let derived =
-    domain.contract === null
-      ? copyWithoutContract(domain)
-      : copyWithContract(domain, domain.contract);
-  if (domain.engineTenant !== undefined) {
-    derived = derived.withEngineTenant(domain.engineTenant);
-  }
+  // A domain built in code keeps its write scope, which also bounds reads. The
+  // operations stay behind.
+  const scope = writes.scope;
+  const derived = copyDomain(
+    domain,
+    (section) => delete section.row_revision,
+    scope === undefined ? {} : { writes: { scope } },
+  );
   READ_ONLY_DOMAINS.set(domain, derived);
   return derived;
+}
+
+/**
+ * Returns a cached copy of `domain` for writes to children that a parent row of
+ * the session's tenant holds. An engine with a tenant writes a table without a
+ * tenant column only if the domain is marked `writes.scope.shared`. The mark is
+ * set on this copy, which does not leave the package: the caller limits every
+ * such write to the parent's key.
+ */
+function heldDomain(domain: Domain): Domain {
+  if (domain.writeShared) return domain;
+  const cached = HELD_DOMAINS.get(domain);
+  if (cached) return cached;
+  const scope = {
+    ...(domain.writes?.scope as Record<string, unknown> | undefined),
+    shared: true,
+  };
+  const derived = copyDomain(
+    domain,
+    (section) => (section.scope = structuredClone(scope)),
+    {
+      writes: { ...domain.writes, scope },
+      ...(domain.rules === undefined
+        ? {}
+        : { rules: domain.rules.artifact() }),
+    },
+  );
+  HELD_DOMAINS.set(domain, derived);
+  return derived;
+}
+
+/** A copy of `domain` with another write section: `change` edits that of a contract, `inCode` replaces that of a domain built in code. */
+function copyDomain(
+  domain: Domain,
+  change: (writes: Record<string, unknown>) => unknown,
+  inCode: Pick<DomainInput, "writes" | "rules">,
+): Domain {
+  const derived =
+    domain.contract === null
+      ? copyWithoutContract(domain, inCode)
+      : copyWithContract(domain, domain.contract, change);
+  return domain.engineTenant === undefined
+    ? derived
+    : derived.withEngineTenant(domain.engineTenant);
 }
 
 function copyWithContract(
   domain: Domain,
   contract: Readonly<Record<string, unknown>>,
+  change: (writes: Record<string, unknown>) => unknown,
 ): Domain {
   const document = structuredClone(contract) as Record<string, unknown>;
-  delete (document.writes as Record<string, unknown>).row_revision;
+  document.writes ??= {};
+  change(document.writes as Record<string, unknown>);
   // `requiredPredicate` holds the contract's required filters and the host's.
   delete document.required_filters;
   return Domain.parse(document, false, domain.requiredPredicate);
 }
 
-function copyWithoutContract(domain: Domain): Domain {
+function copyWithoutContract(
+  domain: Domain,
+  extra: Pick<DomainInput, "writes" | "rules">,
+): Domain {
   const associations: Record<string, AssociationInput> = {};
   for (const [name, association] of domain.associations) {
     associations[name] = {
@@ -56,8 +109,6 @@ function copyWithoutContract(domain: Domain): Domain {
       fields: Object.fromEntries(association.fields),
     };
   }
-  // The write scope also bounds reads. The operations stay behind.
-  const scope = domain.writes?.scope;
   return new Domain({
     name: domain.name,
     table: domain.table,
@@ -71,7 +122,7 @@ function copyWithoutContract(domain: Domain): Domain {
     ...(domain.requiredPredicate === undefined
       ? {}
       : { requiredPredicate: domain.requiredPredicate }),
-    ...(scope === undefined ? {} : { writes: { scope } }),
+    ...extra,
   });
 }
 
@@ -135,7 +186,11 @@ export class Session {
     Object.freeze(this);
   }
 
-  /** Creates a governed Selecto Engine for `domain` bound to this session's tenant/scope. */
+  /**
+   * Creates a governed Selecto Engine for `domain` bound to this session's tenant/scope.
+   * A session with a tenant refuses a domain that declares no tenant column with
+   * `missing_tenant_scope`.
+   */
   engine(domain: Domain): Engine {
     if (!(domain instanceof Domain)) {
       throw new RepoError(
@@ -143,15 +198,8 @@ export class Session {
         "engine requires a validated Selecto Domain",
       );
     }
-    const scope: TrustedScope = {
-      ...(!this.unscoped && this.tenant !== undefined && hasTenantScope(domain)
-        ? { tenant: this.tenant }
-        : {}),
-      ...(Object.keys(this.context).length > 0
-        ? { context: this.context }
-        : {}),
-    };
-    return new Engine(domain, this.adapter, scope);
+    if (!canRead(this, domain)) refuseMissingTenantColumn(domain, false);
+    return boundEngine(this, domain);
   }
 
   /** Creates a read-only Engine (omitting `row_revision`) for shaped rows/aggregates/rims. */
@@ -192,6 +240,90 @@ export class Session {
       options,
     ) as Promise<T>;
   }
+}
+
+function boundEngine(session: Session, domain: Domain): Engine {
+  const scope: TrustedScope = {
+    ...(!session.unscoped && session.tenant !== undefined
+      ? { tenant: session.tenant }
+      : {}),
+    ...(Object.keys(session.context).length > 0
+      ? { context: session.context }
+      : {}),
+  };
+  return new Engine(domain, session.adapter, scope);
+}
+
+function refuseMissingTenantColumn(domain: Domain, writes: boolean): never {
+  throw new RepoError(
+    REPO_ERROR_CODES.MISSING_TENANT_SCOPE,
+    `the session has a tenant, but the domain ${domain.name} does not say which column holds it: declare source.tenant_field, or use a session with { unscoped: true }` +
+      (writes
+        ? "; if all tenants share the table, declare writes.scope.shared to write it"
+        : ""),
+    { domain: domain.name, relation: domain.table },
+  );
+}
+
+/** Whether the session may read `domain`: its tenant limits the rows, or the session is unscoped. */
+export function canRead(session: Session, domain: Domain): boolean {
+  return session.unscoped || hasTenantScope(domain);
+}
+
+/**
+ * Whether the rows of a child collection without a tenant column are limited by
+ * their parents: the relationship owns them, and the parents are limited to the
+ * tenant themselves (`held`, if they have no tenant column either). A child that
+ * has the column is limited by it.
+ */
+export function holdsChildren(
+  session: Session,
+  parent: Domain,
+  held: boolean,
+  rel: NormalizedWriteRel,
+): boolean {
+  if (session.unscoped || hasTenantScope(rel.domain) || !rel.owned) return false;
+  return hasTenantScope(parent) || (held && !parent.writeShared);
+}
+
+/** Refuses a selection that reads a domain the tenant does not limit, before the first statement. */
+export function admitReads(session: Session, spec: Spec, held = false): void {
+  if (!held && !canRead(session, spec.domain))
+    refuseMissingTenantColumn(spec.domain, false);
+  for (const child of spec.children.values()) {
+    admitReads(
+      session,
+      child.spec,
+      holdsChildren(session, spec.domain, held, child.rel),
+    );
+  }
+}
+
+/** The engine for one level of a selection; the parents of `held` rows limit them. */
+export function levelEngine(
+  session: Session,
+  domain: Domain,
+  held: boolean,
+): Engine {
+  return held ? boundEngine(session, domain) : session.engine(domain);
+}
+
+/** The engine for a write, which may also go to a table that all tenants share. */
+export function writeEngine(session: Session, domain: Domain): Engine {
+  if (!canRead(session, domain) && !domain.writeShared)
+    refuseMissingTenantColumn(domain, true);
+  return boundEngine(session, domain);
+}
+
+/** The engine for writes to the children of a row of `parent`, each of them limited to that row's key. */
+export function childWriteEngine(
+  session: Session,
+  parent: Domain,
+  rel: NormalizedWriteRel,
+): Engine {
+  return holdsChildren(session, parent, false, rel)
+    ? boundEngine(session, heldDomain(rel.domain))
+    : writeEngine(session, rel.domain);
 }
 
 export function createSession(
