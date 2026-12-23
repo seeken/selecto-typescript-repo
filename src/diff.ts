@@ -810,7 +810,16 @@ export function valuesEqual(a: unknown, b: unknown): boolean {
   if (a instanceof Date && b instanceof Date) {
     return a.getTime() === b.getTime();
   }
-  return false;
+  if (a instanceof Uint8Array && b instanceof Uint8Array) {
+    return a.length === b.length && a.every((byte, i) => byte === b[i]);
+  }
+  // Runtime scalars, such as Decimal and Instant, have one text for each value.
+  return (
+    isScalarObject(a) &&
+    isScalarObject(b) &&
+    Object.getPrototypeOf(a) === Object.getPrototypeOf(b) &&
+    String(a) === String(b)
+  );
 }
 
 export function deepEqualValues(a: unknown, b: unknown): boolean {
@@ -822,8 +831,8 @@ export function deepEqualValues(a: unknown, b: unknown): boolean {
     }
     return true;
   }
-  const ma = asRecord(a);
-  const mb = asRecord(b);
+  const ma = isScalarObject(a) ? undefined : asRecord(a);
+  const mb = isScalarObject(b) ? undefined : asRecord(b);
   if (ma && mb) {
     const keysA = Object.keys(ma);
     const keysB = Object.keys(mb);
@@ -836,6 +845,15 @@ export function deepEqualValues(a: unknown, b: unknown): boolean {
   return false;
 }
 
+/** An object that is one value, unlike a list or a record. */
+function isScalarObject(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype !== Object.prototype && prototype !== null;
+}
+
+/** Copies lists, records, dates and bytes. Runtime scalars are immutable and kept. */
 export function deepClone<T>(value: T): T {
   if (value === null || value === undefined || typeof value !== "object") {
     return value;
@@ -846,6 +864,10 @@ export function deepClone<T>(value: T): T {
   if (Array.isArray(value)) {
     return value.map((item) => deepClone(item)) as T;
   }
+  if (value instanceof Uint8Array) {
+    return Uint8Array.prototype.slice.call(value) as T;
+  }
+  if (isScalarObject(value)) return value;
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     out[k] = deepClone(v);

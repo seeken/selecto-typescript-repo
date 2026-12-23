@@ -176,7 +176,10 @@ async function loadLevel(
 
     if (!useTwoStepRims) {
       for (const rimName of spec.rims.keys()) {
-        record[rimName] = collapseAllNull(rimBuckets.get(rimName));
+        record[rimName] = collapseAllNull(
+          rimBuckets.get(rimName),
+          spec.rims.get(rimName)!,
+        );
       }
     }
 
@@ -378,7 +381,10 @@ async function hydrateConeRims(
     }
     const hydrated: Record<string, unknown> = {};
     for (const rimName of spec.rims.keys()) {
-      hydrated[rimName] = collapseAllNull(rimBuckets.get(rimName));
+      hydrated[rimName] = collapseAllNull(
+          rimBuckets.get(rimName),
+          spec.rims.get(rimName)!,
+        );
     }
     byPk.set(canonicalId(pkVal), hydrated);
   }
@@ -437,22 +443,22 @@ function assignNestedRim(
   cur[path[path.length - 1]!] = value;
 }
 
+/** A rim is null where no row was joined: all its fields and its own rims are. */
 function collapseAllNull(
   record: Record<string, unknown> | undefined,
+  rim: RimSpec,
 ): Record<string, unknown> | null {
   if (!record) return null;
-  const keys = Object.keys(record);
-  if (keys.length === 0) return null;
-  let allNull = true;
-  for (const key of keys) {
-    const val = record[key];
-    if (val !== null && typeof val === "object" && !Array.isArray(val)) {
-      const collapsed = collapseAllNull(val as Record<string, unknown>);
-      record[key] = collapsed;
-      if (collapsed !== null) allNull = false;
-    } else if (val !== null && val !== undefined) {
-      allNull = false;
-    }
+  for (const [name, nested] of rim.nestedRims) {
+    if (Object.hasOwn(record, name))
+      record[name] = collapseAllNull(
+        record[name] as Record<string, unknown>,
+        nested,
+      );
   }
-  return allNull ? null : record;
+  return Object.values(record).some(
+    (value) => value !== null && value !== undefined,
+  )
+    ? record
+    : null;
 }

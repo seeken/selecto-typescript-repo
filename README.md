@@ -101,6 +101,8 @@ A child also has to stay within the association that relates it to its parent:
 - If both domains declare a `tenant_field`, an unscoped session writes only children that have their parent's tenant. A new child then has to give it: one without it is refused with `repo_missing_required_field`, and one with another tenant, or whose parent has none, with `query_rule_violation`.
 - Compared fields, scope keys, a join table and a field that the child's domain does not declare are checked by a query on the parent, which the session must be allowed to read.
 
+Where the child domain declares `row_revision`, an update or delete of a child checks that the row is still the one that the cone was loaded with. If it is not, `update()` is refused with `stale_revision` (412) and nothing is written. PostgreSQL locks the rows for the check. Changes to other children of the same parent are no conflict. In a transaction of the host, a refused `update()` takes back only what it wrote itself.
+
 On PostgreSQL 17 and later, two or more changes to one collection are sent as one `MERGE` when the result is the same as writing the rows one by one. A collection is written one row at a time when:
 
 - its association compares fields, or has scope keys or a join table;

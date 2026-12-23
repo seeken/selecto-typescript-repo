@@ -450,7 +450,6 @@ const CASES: readonly Case[] = [
     writes: { row_revision: { columns: ["sku", "qty"], required: true } },
     lines: UPDATES,
     merges: 0,
-    code: "row_revision_required",
   },
   {
     name: "host-bound field without its context",

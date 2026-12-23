@@ -1,6 +1,8 @@
 import {
   Expr,
   WriteCommand,
+  telemetryOperation,
+  telemetryStage,
   type Engine,
   type Expression,
   type Statement,
@@ -34,10 +36,13 @@ import {
   canRead,
   childWriteEngine,
   holdsChildren,
+  levelEngine,
+  readOnlyDomain,
   writeEngine,
   type Session,
 } from "./session.js";
 import type { ChildSpec, Spec } from "./spec.js";
+import { canonicalId } from "./value.js";
 
 export interface PreviewStatement {
   readonly kind: "anchor" | "merge" | "update" | "insert" | "delete";
@@ -71,6 +76,14 @@ function childCommands(
   const parentKeyVal = cone.original[cs.parentKey];
   const owned = (childId: unknown) =>
     Expr.all(Expr.eq(childPk, childId), Expr.eq(cs.childKey, parentKeyVal));
+  // `verifyChildRevisions` compares every revision. A domain that requires one
+  // wants it on the command too.
+  const declared = cs.domain.writes?.row_revision as
+    { readonly required?: unknown } | undefined;
+  const revision = (childId: unknown): Record<string, unknown> => {
+    const token = cone.childRevisions[cs.name]?.[canonicalId(childId)];
+    return declared?.required === true && token ? { row_revision: token } : {};
+  };
   return {
     inserts: delta.create.map(
       (row) =>
@@ -91,6 +104,7 @@ function childCommands(
             assignments: patch,
             predicate: owned(childId),
             expectedCount: 1,
+            metadata: revision(childId),
           }),
       ),
       ...delta.delete.map(
@@ -100,10 +114,60 @@ function childCommands(
             relation,
             predicate: owned(row[childPk]),
             expectedCount: 1,
+            metadata: revision(row[childPk]),
           }),
       ),
     ],
   };
+}
+
+/**
+ * Refuses the update when a child that it changes is no longer the row that the
+ * cone was loaded with. On PostgreSQL the rows stay locked until they are
+ * written. A row that is gone is left to its write, which then finds none.
+ */
+async function verifyChildRevisions(
+  session: Session,
+  { spec, original, childRevisions }: Cone,
+  diff: DiffResult,
+): Promise<void> {
+  for (const [name, delta] of Object.entries(diff.children)) {
+    const cs = spec.children.get(name)!,
+      pk = cs.spec.primaryKey,
+      loaded = childRevisions[name] ?? {};
+    const ids = [...delta.update, ...delta.delete]
+      .map((row) => row[pk])
+      .filter((id) => Object.hasOwn(loaded, canonicalId(id)));
+    if (ids.length === 0) continue;
+    const held = holdsChildren(session, spec.domain, false, cs.rel);
+    const rows = Expr.all(
+      Expr.in(pk, ...ids),
+      Expr.eq(cs.childKey, original[cs.parentKey]),
+    );
+    if (supportsForShare(session)) {
+      const locking = levelEngine(
+        session,
+        readOnlyDomain(cs.spec.domain),
+        held,
+      );
+      // One order for every update, so that two of them cannot wait for each other.
+      await locking.all(
+        locking.query().select(pk).where(rows).orderBy(pk).forUpdate(),
+      );
+    }
+    const engine = levelEngine(session, cs.spec.domain, held);
+    const live = await engine.all(engine.query().select(pk).where(rows));
+    for (const [index, [id]] of live.rows.entries()) {
+      const expected = loaded[canonicalId(id)],
+        actual = live.rowRevisions?.[index];
+      if (actual === expected) continue;
+      throw new RepoError(
+        REPO_ERROR_CODES.STALE_REVISION,
+        `a row of ${name} was modified concurrently`,
+        { relationship: name, id, expected, actual },
+      );
+    }
+  }
 }
 
 /** The child writes of a cone update in order, each group as one MERGE where `planMerge` allows it. */
@@ -162,9 +226,30 @@ async function executeMerge(
 ): Promise<void> {
   const adapter = session.adapter as MergeAdapter;
   try {
-    await adapter.transaction!(
-      () => adapter.executeCompiledDeltaMergeUnsafe(merge),
-      engineTenant(engine),
+    // The adapter sends the statement itself, so the write is reported here, as
+    // `Engine.executeWrite` reports a single row.
+    await telemetryOperation({ operationKind: "write_execute" }, () =>
+      telemetryStage("write_execute", { shape: "detail" }, async (span) => {
+        if (span) span.attributes["selecto.write.phase"] = "execute";
+        const known = span?.options.domains?.get(engine.domain);
+        if (known)
+          for (let owner = span; owner; owner = owner.parent)
+            owner.domain(known);
+        const finish = (result: string): void => {
+          span?.writeResult("execute", result);
+          span?.parent?.writeResult("execute", result);
+        };
+        try {
+          await adapter.transaction!(
+            () => adapter.executeCompiledDeltaMergeUnsafe(merge),
+            engineTenant(engine),
+          );
+          finish("committed");
+        } catch (error) {
+          finish("error");
+          throw error;
+        }
+      }),
     );
   } catch (error) {
     if (!mergeRetryable(error)) throw error;
@@ -334,7 +419,16 @@ export class ConePlan {
       if (needsJoin(session, rel)) admitRead(session, spec.domain);
     }
 
-    return session.transaction(async (txSession) => {
+    // In a transaction of the host, a refused update takes back what it wrote,
+    // so the cone still has the revisions of the rows.
+    const atomic: Session["transaction"] = (work) =>
+      session.inTransaction && session.adapter.transaction
+        ? session.adapter.transaction(
+            () => work(session),
+            engineTenant(writeEngine(session, spec.domain)),
+          )
+        : session.transaction(work);
+    return atomic(async (txSession) => {
       const rootEngine = writeEngine(txSession, spec.domain);
 
       if (this.usesAnchor) {
@@ -394,6 +488,7 @@ export class ConePlan {
         }
       }
 
+      await verifyChildRevisions(txSession, this.cone, this.diff);
       const joined = Object.entries(this.diff.children)
         .filter(([name]) => needsJoin(session, spec.children.get(name)!.rel))
         .map(([name, delta]) => {
