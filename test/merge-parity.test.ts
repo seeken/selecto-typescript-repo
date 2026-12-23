@@ -512,6 +512,24 @@ const CASES: readonly Case[] = [
       ],
     },
     merges: 0,
+    code: "query_rule_violation",
+  },
+  {
+    name: "updates that leave a required filter as the domain allows",
+    child: { required_filters: [["eq", "status", "open"]] },
+    writes: {
+      scope: {
+        tenant: { required: true, field: "tenant_id" },
+        may_leave: ["status"],
+      },
+    },
+    lines: {
+      update: [
+        { id: 1, status: "closed" },
+        { id: 2, qty: 5 },
+      ],
+    },
+    merges: 0,
   },
   {
     name: "updates that keep the field of a required filter",
