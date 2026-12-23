@@ -246,42 +246,99 @@ export class Session {
    * of Selecto domains that share this session's adapter and tenant scope.
    * An adapter with a `tenantBinding` compares the session's tenant with the
    * database context before the transaction begins.
+   *
+   * `readOnly` and `timeoutMs` are enforced by the database. An adapter that
+   * cannot do so refuses them with `unsupported_feature`. Inside a transaction,
+   * `work` joins the active one, whose options are settled, so none are taken.
    */
   async transaction<T>(
     work: (txSession: Session) => Promise<T>,
     options?: Omit<TransactionOptions, "tenant">,
   ): Promise<T> {
-    if (options && "tenant" in options) {
-      throw new RepoError(
-        REPO_ERROR_CODES.INVALID_ARGUMENT,
-        "a transaction has the tenant of its session: create the session with it",
-      );
-    }
+    const settings = transactionSettings(options);
     if (this.inTransaction) {
+      const [given] = Object.keys(settings);
+      if (given !== undefined) {
+        throw new RepoError(
+          REPO_ERROR_CODES.INVALID_ARGUMENT,
+          `the session is already in a transaction, whose options cannot change: ${given}`,
+          { option: given },
+        );
+      }
       return work(this);
     }
-    const adapterTx = this.adapter.transaction;
-    if (typeof adapterTx !== "function") {
+    const { adapter } = this;
+    if (typeof adapter.transaction !== "function") {
       throw new RepoError(
         REPO_ERROR_CODES.INVALID_ARGUMENT,
         "configured adapter does not support transactions",
       );
     }
-    const txSession = new Session(
-      this.adapter,
-      {
-        ...(this.tenant === undefined ? {} : { tenant: this.tenant }),
-        unscoped: this.unscoped,
-        context: this.context,
-      },
-      true,
-    );
-    return adapterTx.call(
-      this.adapter,
-      () => work(txSession),
-      { ...options, ...hostTenant(this) },
-    ) as Promise<T>;
+    const inTransaction = (local: Adapter): Promise<T> =>
+      work(
+        new Session(
+          local,
+          {
+            ...(this.tenant === undefined ? {} : { tenant: this.tenant }),
+            unscoped: this.unscoped,
+            context: this.context,
+          },
+          true,
+        ),
+      );
+    const all = { ...settings, ...hostTenant(this) };
+    if (settings.readOnly === undefined && settings.timeoutMs === undefined)
+      return adapter.transaction(() => inTransaction(adapter), all);
+    if (typeof adapter.governedTransaction !== "function") {
+      throw new RepoError(
+        "unsupported_feature",
+        "the adapter cannot enforce readOnly or timeoutMs in a transaction",
+      );
+    }
+    return adapter.governedTransaction(inTransaction, all);
   }
+}
+
+const TRANSACTION_OPTIONS = ["signal", "dbContext", "readOnly", "timeoutMs"];
+
+/** The options that a caller gave a value, or a refusal of one that means nothing here. */
+function transactionSettings(
+  options: Omit<TransactionOptions, "tenant"> | undefined,
+): TransactionOptions {
+  const refuse = (message: string, details = {}): never => {
+    throw new RepoError(REPO_ERROR_CODES.INVALID_ARGUMENT, message, details);
+  };
+  if (options === undefined || options === null) return {};
+  if (typeof options !== "object" || Array.isArray(options))
+    return refuse("the options of a transaction must be an object");
+  const settings: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(options)) {
+    if (key === "tenant")
+      refuse(
+        "a transaction has the tenant of its session: create the session with it",
+      );
+    if (!TRANSACTION_OPTIONS.includes(key))
+      refuse(
+        `a transaction takes ${TRANSACTION_OPTIONS.join(", ")}, not ${key}`,
+        { option: key },
+      );
+    if (value === undefined) continue;
+    if (key === "readOnly" && typeof value !== "boolean")
+      refuse("readOnly must be true or false", { option: key });
+    if (
+      key === "timeoutMs" &&
+      (!Number.isSafeInteger(value) ||
+        (value as number) < 1 ||
+        (value as number) > 60_000)
+    )
+      refuse("timeoutMs must be a whole number from 1 to 60000", {
+        option: key,
+      });
+    // An ordinary transaction may write already.
+    if (key === "readOnly" && value === false) continue;
+    settings[key] = value;
+  }
+  return settings;
 }
 
 /** The tenant that the session's engines and transactions name; an unscoped session names none. */

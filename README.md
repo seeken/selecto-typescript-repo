@@ -59,6 +59,18 @@ await adapter.withDBContext(
 );
 ```
 
+### Transactions
+
+`session.transaction(work, options)` runs `work` with a session whose queries and writes share one transaction. It takes these options and refuses any other with `repo_invalid_argument`:
+
+| Option | Meaning |
+| --- | --- |
+| `readOnly` | The database refuses every write in the transaction. |
+| `timeoutMs` | A deadline from 1 to 60000 ms: for each statement on PostgreSQL, for the whole callback on SQLite. |
+| `signal`, `dbContext` | Passed to the adapter. |
+
+PostgreSQL takes `readOnly` and `timeoutMs` together or alone. An `SQLiteAdapter` takes only both together, and only if it was made with `{ snapshotDeadlines: true }`. An adapter that cannot enforce them refuses them with `unsupported_feature` before the transaction begins. A call inside a transaction joins it and takes no options.
+
 ### Migrating
 
 Sessions with a tenant used to read and write a domain without a tenant column unlimited. For each domain that `missing_tenant_scope` names, choose one of the three ways above. A relationship without `ownership` counts as not owned here.
