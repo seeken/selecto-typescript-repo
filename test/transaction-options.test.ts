@@ -278,7 +278,11 @@ void test(
             },
             { timeoutMs: 100 },
           ),
-          /Execution failed/,
+          (error) => {
+            assert.equal(effectiveErrorCode(error), "query_timeout");
+            assert.equal(httpStatusForError(error), 504);
+            return true;
+          },
         );
         await holder.query("COMMIT");
       } finally {

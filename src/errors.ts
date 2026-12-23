@@ -122,6 +122,8 @@ export function httpStatusForError(error: unknown): number {
     case REPO_ERROR_CODES.INVALID_ARGUMENT:
     case REPO_ERROR_CODES.INVALID_IDENTITY:
       return 400;
+    case "query_timeout":
+      return 504;
     default:
       return 500;
   }

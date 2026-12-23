@@ -69,7 +69,7 @@ await adapter.withDBContext(
 | `timeoutMs` | A deadline from 1 to 60000 ms: for each statement on PostgreSQL, for the whole callback on SQLite. |
 | `signal`, `dbContext` | Passed to the adapter. |
 
-PostgreSQL takes `readOnly` and `timeoutMs` together or alone. An `SQLiteAdapter` takes only both together, and only if it was made with `{ snapshotDeadlines: true }`. An adapter that cannot enforce them refuses them with `unsupported_feature` before the transaction begins. A call inside a transaction joins it and takes no options.
+PostgreSQL takes `readOnly` and `timeoutMs` together or alone. An `SQLiteAdapter` takes only both together, and only if it was made with `{ snapshotDeadlines: true }`. An adapter that cannot enforce them refuses them with `unsupported_feature` before the transaction begins. A read or write stopped by the deadline fails with `query_timeout` (504); once that error leaves the callback, nothing of the transaction is stored. A call inside a transaction joins it and takes no options.
 
 ### Migrating
 
