@@ -624,6 +624,31 @@ void test("a session with a tenant refuses children that its rows do not hold be
   }
 });
 
+void test("a held child whose table has a tenant column in another part of its domain is not written", async () => {
+  const session = createSession(closed(), { tenant: 7 });
+  const document = ordersContract();
+  child(document).schemas.siblings = {
+    ...structuredClone(document.schemas.customers),
+    source_table: "items",
+  };
+  const parent = { id: 9, number: "n" };
+  await assert.rejects(
+    repoOf(document).createCone(
+      session,
+      { ...parent, items: [{ id: 99, sku: "s" }] },
+      ["number"],
+    ),
+    (error) => {
+      missingTenant("items")(error);
+      assert.match(
+        String(error),
+        /tenant column of items in schemas\.siblings\.tenant_field.*declare source\.tenant_field/,
+      );
+      return true;
+    },
+  );
+});
+
 onEachBackend(
   "a session with a tenant writes a table that all tenants share",
   async ({ adapter, all }) => {

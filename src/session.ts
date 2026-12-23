@@ -1,6 +1,7 @@
 import {
   Domain,
   Engine,
+  SelectoRefusalError,
   type Adapter,
   type AssociationInput,
   type DomainInput,
@@ -46,7 +47,8 @@ export function readOnlyDomain(domain: Domain): Domain {
  * the session's tenant holds. An engine with a tenant writes a table without a
  * tenant column only if the domain is marked `writes.scope.shared`. The mark is
  * set on this copy, which does not leave the package: the caller limits every
- * such write to the parent's key.
+ * such write to the parent's key. A child whose table has a tenant column in
+ * another part of its domain is refused: its own source has to declare it.
  */
 function heldDomain(domain: Domain): Domain {
   if (domain.writeShared) return domain;
@@ -56,16 +58,35 @@ function heldDomain(domain: Domain): Domain {
     ...(domain.writes?.scope as Record<string, unknown> | undefined),
     shared: true,
   };
-  const derived = copyDomain(
-    domain,
-    (section) => (section.scope = structuredClone(scope)),
-    {
-      writes: { ...domain.writes, scope },
-      ...(domain.rules === undefined
-        ? {}
-        : { rules: domain.rules.artifact() }),
-    },
-  );
+  let derived: Domain;
+  try {
+    derived = copyDomain(
+      domain,
+      (section) => (section.scope = structuredClone(scope)),
+      {
+        writes: { ...domain.writes, scope },
+        ...(domain.rules === undefined
+          ? {}
+          : { rules: domain.rules.artifact() }),
+      },
+    );
+  } catch (error) {
+    if (
+      error instanceof SelectoRefusalError &&
+      Array.isArray(error.details.tenant_path)
+    )
+      throw new RepoError(
+        REPO_ERROR_CODES.MISSING_TENANT_SCOPE,
+        `the domain ${domain.name} declares a tenant column of ${domain.table} in ${error.details.tenant_path.join(".")}, but not for its own source: declare source.tenant_field and writes.scope.tenant, or remove the other declaration`,
+        {
+          domain: domain.name,
+          relation: domain.table,
+          tenant_path: error.details.tenant_path,
+        },
+        { cause: error },
+      );
+    throw error;
+  }
   HELD_DOMAINS.set(domain, derived);
   return derived;
 }

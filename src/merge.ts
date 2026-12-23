@@ -50,6 +50,12 @@ const COLUMN_TYPES: ReadonlyMap<string, readonly string[]> = new Map([
 
 const MAX_PARAMETERS = 60_000;
 
+/** A MERGE for the child rows of one group, to send where `tableAllowsMerge`. */
+export interface MergePlan {
+  readonly compiled: CompiledDeltaMerge;
+  readonly rows: readonly DeltaMergeRow[];
+}
+
 /**
  * One MERGE for `commands`, or `undefined` when they have to run one by one.
  *
@@ -57,15 +63,13 @@ const MAX_PARAMETERS = 60_000;
  * they hold its tenant, required filters and host-bound values. A command the
  * Engine refuses, or one that needs more than plain values and equalities
  * (data rules, a required revision, reference checks, nested collections, an
- * expression), yields `undefined`, as does a table on which one statement and
- * several could differ. The caller then sends single-row statements, which
- * report every refusal.
+ * expression), yields `undefined`. The caller then sends single-row
+ * statements, which report every refusal.
  */
 export async function planMerge(
-  adapter: MergeAdapter,
   engine: Engine,
   commands: readonly WriteCommand[],
-): Promise<CompiledDeltaMerge | undefined> {
+): Promise<MergePlan | undefined> {
   const { domain } = engine;
   if (commands.length < 2 || !plainDomain(domain)) return undefined;
   const rows: DeltaMergeRow[] = [];
@@ -88,17 +92,35 @@ export async function planMerge(
     returning: [domain.primaryKey],
   });
   if (!compiled || compiled.params.length > MAX_PARAMETERS) return undefined;
+  return { compiled, rows };
+}
+
+/**
+ * Runs `write` where the table allows the MERGE, both under one savepoint of
+ * the caller's transaction, and says whether it ran. Otherwise nothing has been
+ * written and the rows are to be sent one by one. The table is looked at anew
+ * for each MERGE, so nothing about it is kept that a later change could make
+ * wrong. The look also locks it until the transaction ends, against a change of
+ * its columns or name.
+ */
+export async function withMerge(
+  adapter: MergeAdapter,
+  engine: Engine,
+  plan: MergePlan,
+  write: () => Promise<unknown>,
+): Promise<boolean> {
+  const tenant = engineTenant(engine);
   try {
     // A view has no row identity to look up, which fails the query. The
     // savepoint keeps that failure out of the caller's transaction.
-    const tenant = engineTenant(engine);
-    const allowed = await adapter.transaction!(
-      () => tableAllowsMerge(adapter, tenant, domain, rows),
-      tenant,
-    );
-    return allowed ? compiled : undefined;
+    return await adapter.transaction!(async () => {
+      if (!(await tableAllowsMerge(adapter, tenant, engine.domain, plan.rows)))
+        return false;
+      await write();
+      return true;
+    }, tenant);
   } catch (error) {
-    if (mergeRetryable(error)) return undefined;
+    if (mergeRetryable(error)) return false;
     throw error;
   }
 }
@@ -108,7 +130,7 @@ export async function planMerge(
  * back: they name the row and constraint at fault. A lost connection, a
  * timeout, a deadlock or a serialization failure is reported as it is.
  */
-export function mergeRetryable(error: unknown): boolean {
+function mergeRetryable(error: unknown): boolean {
   return (
     error instanceof SelectoRefusalError &&
     (error.code === "cardinality_mismatch" ||
@@ -309,6 +331,21 @@ const COLUMNS = new Domain({
       relatedKey: "confrelid",
       cardinality: "many",
     },
+    indexes: {
+      table: "pg_index",
+      fields: {
+        indexrelid: "integer",
+        indrelid: "integer",
+        indkey: "string",
+        indnkeyatts: "integer",
+        indpred: "string",
+        indisunique: "boolean",
+        indisexclusion: "boolean",
+      },
+      ownerKey: "attrelid",
+      relatedKey: "indrelid",
+      cardinality: "many",
+    },
     self_references: {
       table: "pg_constraint",
       fields: { conrelid: "integer", confrelid: "integer", contype: "string" },
@@ -317,21 +354,6 @@ const COLUMNS = new Domain({
       cardinality: "many",
       conditions: [{ left: "attrelid", op: "eq", right: "conrelid" }],
     },
-  },
-});
-
-const INDEXES = new Domain({
-  name: "postgresql_indexes",
-  table: "pg_index",
-  primaryKey: "indexrelid",
-  fields: {
-    indexrelid: "integer",
-    indrelid: "integer",
-    indkey: "string",
-    indnkeyatts: "integer",
-    indpred: "string",
-    indisunique: "boolean",
-    indisexclusion: "boolean",
   },
 });
 
@@ -367,10 +389,32 @@ async function tableAllowsMerge(
     primaryKey: "tableoid",
     fields: { tableoid: "integer" },
   });
+  // Rows that are only inserted go in the order given, and rows that are only
+  // deleted cannot conflict. Any other mix may reach a unique index in an
+  // order of the planner's choosing, so its indexes come beside each column.
+  const ordered = updates || (inserts && deletes);
   const catalog = new Engine(COLUMNS, adapter, tenant);
   let query = catalog
     .query()
-    .select("attrelid", "attname", "attnum", "attcollation", "type.typname")
+    .select(
+      "attname",
+      "attnum",
+      "attcollation",
+      "type.typname",
+      ...(ordered
+        ? [
+            "indexes.indexrelid",
+            "indexes.indkey",
+            "indexes.indnkeyatts",
+            "indexes.indpred",
+            "indexes.indisunique",
+            "indexes.indisexclusion",
+          ]
+        : []),
+    )
+    .where(
+      Expr.in("attname", ...new Set([...matched, ...assigned, domain.primaryKey])),
+    )
     .where(
       Expr.compareAny("eq", "attrelid", table, (source) =>
         source.select("tableoid").limit(1),
@@ -392,7 +436,7 @@ async function tableAllowsMerge(
     );
   const found = await catalog.all(query);
   const columns = new Map(
-    found.rows.map(([, name, number, collation, type]) => [
+    found.rows.map(([name, number, collation, type]) => [
       String(name),
       {
         number: String(number),
@@ -414,23 +458,15 @@ async function tableAllowsMerge(
       return false;
   }
 
-  // Rows that are only inserted go in the order given, and rows that are only
-  // deleted cannot conflict. Any other mix may reach a unique index in an
-  // order of the planner's choosing.
-  if (!updates && !(inserts && deletes)) return true;
+  if (!ordered) return true;
   const key = columns.get(domain.primaryKey)?.number;
   const written = new Set([...assigned].map((f) => columns.get(f)!.number));
-  const reader = new Engine(INDEXES, adapter, tenant);
-  const indexes = await reader.all(
-    reader
-      .query()
-      .select("indkey", "indnkeyatts", "indpred", "indisunique")
-      .where(Expr.eq("indrelid", found.rows[0]![0]))
-      .where(
-        Expr.any(Expr.eq("indisunique", true), Expr.eq("indisexclusion", true)),
-      ),
+  const indexes = new Map(
+    found.rows.map(([, , , , id, ...index]) => [String(id), index]),
   );
-  return indexes.rows.every(([attributes, size, predicate, unique]) => {
+  return [...indexes.values()].every((index) => {
+    const [attributes, size, predicate, unique, exclusion] = index;
+    if (unique !== true && exclusion !== true) return true;
     const keys = String(attributes).split(" ").slice(0, Number(size));
     // Rows with keys of their own never meet in an index that holds the key.
     if (unique === true && key !== undefined && keys.includes(key))

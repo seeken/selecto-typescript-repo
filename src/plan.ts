@@ -8,7 +8,6 @@ import {
   type Statement,
   type WriteResult,
 } from "@selecto/typescript";
-import type { CompiledDeltaMerge } from "@selecto/typescript/postgresql";
 import {
   diffCone,
   type ChildDelta,
@@ -20,9 +19,10 @@ import { loadTree } from "./loader.js";
 import {
   engineTenant,
   mergeAdapter,
-  mergeRetryable,
   planMerge,
+  withMerge,
   type MergeAdapter,
+  type MergePlan,
 } from "./merge.js";
 import {
   WrittenChildren,
@@ -54,8 +54,9 @@ export interface PreviewStatement {
 type ChildStep =
   | {
       readonly kind: "merge";
+      readonly relationship: string;
       readonly engine: Engine;
-      readonly merge: CompiledDeltaMerge;
+      readonly merge: MergePlan;
       readonly commands: readonly WriteCommand[];
     }
   | {
@@ -170,7 +171,7 @@ async function verifyChildRevisions(
   }
 }
 
-/** The child writes of a cone update in order, each group as one MERGE where `planMerge` allows it. */
+/** The child writes of a cone update in order, each group as one MERGE where `planMerge` has one. */
 async function* childSteps(
   session: Session,
   cone: Cone,
@@ -203,11 +204,15 @@ async function* childSteps(
       inserts.length > 1 ? [inserts, changes] : [[...inserts, ...changes]];
     for (const commands of groups) {
       const merge =
-        adapter && !joined
-          ? await planMerge(adapter, engine, commands)
-          : undefined;
+        adapter && !joined ? await planMerge(engine, commands) : undefined;
       if (merge) {
-        yield { kind: "merge", engine, merge, commands };
+        yield {
+          kind: "merge",
+          relationship: relName,
+          engine,
+          merge,
+          commands,
+        };
         continue;
       }
       for (const command of commands)
@@ -217,18 +222,19 @@ async function* childSteps(
 }
 
 /**
- * Sends a MERGE under a savepoint. If the database refuses it, the same rows
- * are written one by one, so the error is the one a single-row write reports.
+ * Sends a MERGE under a savepoint. If the table does not allow it, or the
+ * database refuses it, the same rows are written one by one, so the error is
+ * the one a single-row write reports.
  */
 async function executeMerge(
   session: Session,
   { engine, merge, commands }: ChildStep & { kind: "merge" },
 ): Promise<void> {
   const adapter = session.adapter as MergeAdapter;
-  try {
-    // The adapter sends the statement itself, so the write is reported here, as
-    // `Engine.executeWrite` reports a single row.
-    await telemetryOperation({ operationKind: "write_execute" }, () =>
+  // The adapter sends the statement itself, so the write is reported here, as
+  // `Engine.executeWrite` reports a single row.
+  const write = (): Promise<void> =>
+    telemetryOperation({ operationKind: "write_execute" }, () =>
       telemetryStage("write_execute", { shape: "detail" }, async (span) => {
         if (span) span.attributes["selecto.write.phase"] = "execute";
         const known = span?.options.domains?.get(engine.domain);
@@ -240,10 +246,7 @@ async function executeMerge(
           span?.parent?.writeResult("execute", result);
         };
         try {
-          await adapter.transaction!(
-            () => adapter.executeCompiledDeltaMergeUnsafe(merge),
-            engineTenant(engine),
-          );
+          await adapter.executeCompiledDeltaMergeUnsafe(merge.compiled);
           finish("committed");
         } catch (error) {
           finish("error");
@@ -251,10 +254,8 @@ async function executeMerge(
         }
       }),
     );
-  } catch (error) {
-    if (!mergeRetryable(error)) throw error;
-    for (const command of commands) await engine.executeWrite(command);
-  }
+  if (await withMerge(adapter, engine, merge, write)) return;
+  for (const command of commands) await engine.executeWrite(command);
 }
 
 /**
@@ -375,19 +376,33 @@ export class ConePlan {
       this.cone,
       this.diff,
     )) {
-      const { sql, params } =
-        step.kind === "merge"
-          ? step.merge
-          : extractPreview(await step.engine.previewWrite(step.command));
-      statements.push({
-        kind:
-          step.kind === "merge"
-            ? "merge"
-            : (step.command.operation as "insert" | "update" | "delete"),
-        relation: step.engine.domain.table,
-        sql,
-        params,
-      });
+      const relation = step.engine.domain.table;
+      if (
+        step.kind === "merge" &&
+        (await withMerge(
+          this.cone.session.adapter as MergeAdapter,
+          step.engine,
+          step.merge,
+          () => Promise.resolve(),
+        ))
+      ) {
+        const { sql, params } = step.merge.compiled;
+        statements.push({ kind: "merge", relation, sql, params });
+        continue;
+      }
+      for (const command of step.kind === "merge"
+        ? step.commands
+        : [step.command]) {
+        const { sql, params } = extractPreview(
+          await step.engine.previewWrite(command),
+        );
+        statements.push({
+          kind: command.operation as "insert" | "update" | "delete",
+          relation,
+          sql,
+          params,
+        });
+      }
     }
 
     return {

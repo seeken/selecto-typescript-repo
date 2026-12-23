@@ -21,6 +21,8 @@ A child collection without a tenant column may be read and written with its pare
 - `parent_key` is the parent's primary key, or a field that is an upsert conflict target by itself. Two tenants' parents could share any other key, and so their children.
 - The parent declares its tenant column, or is held in the same way by its own parent and is not marked `writes.scope.shared`.
 
+If another part of the child's domain, such as a schema, declares a tenant column for the child's own table, declare it for the source too. A write with a tenant is otherwise refused with `missing_tenant_scope`, which names that part.
+
 A child that declares a tenant column is limited by that column as well. The rows are reached only through the parents that the query returned; the child's domain is still refused on its own.
 
 For any other domain without a tenant column:
