@@ -129,7 +129,7 @@ async function executeMerge(
 ): Promise<void> {
   const adapter = session.adapter as MergeAdapter;
   try {
-    await adapter.transaction!(() => adapter.executeCompiledDeltaMerge(merge));
+    await adapter.transaction!(() => adapter.executeCompiledDeltaMergeUnsafe(merge));
   } catch (error) {
     if (!mergeRetryable(error)) throw error;
     for (const command of commands) await engine.executeWrite(command);

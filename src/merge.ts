@@ -15,7 +15,7 @@ import {
 
 export interface MergeAdapter extends Adapter {
   serverMajor(): Promise<number>;
-  executeCompiledDeltaMerge(compiled: CompiledDeltaMerge): Promise<unknown>;
+  executeCompiledDeltaMergeUnsafe(compiled: CompiledDeltaMerge): Promise<unknown>;
 }
 
 /** The adapter when it can send `MERGE ... RETURNING merge_action()` (PostgreSQL 17+). */
@@ -24,7 +24,7 @@ export async function mergeAdapter(
 ): Promise<MergeAdapter | undefined> {
   const candidate = adapter as Partial<MergeAdapter>;
   return typeof candidate.serverMajor === "function" &&
-    typeof candidate.executeCompiledDeltaMerge === "function" &&
+    typeof candidate.executeCompiledDeltaMergeUnsafe === "function" &&
     (await candidate.serverMajor()) >= 17
     ? (candidate as MergeAdapter)
     : undefined;
