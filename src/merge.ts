@@ -17,6 +17,10 @@ import {
 export interface MergeAdapter extends Adapter {
   serverMajor(): Promise<number>;
   executeCompiledDeltaMergeUnsafe(compiled: CompiledDeltaMerge): Promise<unknown>;
+  /** The reference guards of a governed row, unless they need its own statement. */
+  mergeCondition(
+    command: WriteCommand,
+  ): Pick<DeltaMergeRow, "condition"> | undefined;
 }
 
 /** The adapter when it can send `MERGE ... RETURNING merge_action()` (PostgreSQL 17+). */
@@ -62,11 +66,12 @@ export interface MergePlan {
  * The rows are read from the commands as the child Engine governs them, so
  * they hold its tenant, required filters and host-bound values. A command the
  * Engine refuses, or one that needs more than plain values and equalities
- * (data rules, a required revision, reference checks, nested collections, an
- * expression), yields `undefined`. The caller then sends single-row
+ * (data rules, a required revision, the reference check of a key, nested
+ * collections, an expression), yields `undefined`. The caller then sends single-row
  * statements, which report every refusal.
  */
 export async function planMerge(
+  adapter: MergeAdapter,
   engine: Engine,
   commands: readonly WriteCommand[],
 ): Promise<MergePlan | undefined> {
@@ -82,8 +87,9 @@ export async function planMerge(
       throw error;
     }
     const row = mergeRow(domain, governed, `row_${index}`);
-    if (!row) return undefined;
-    rows.push(row);
+    const guarded = adapter.mergeCondition(governed);
+    if (!row || !guarded) return undefined;
+    rows.push({ ...row, ...guarded });
   }
   const compiled = compileDeltaMerge({
     relation: domain.table,
@@ -164,7 +170,6 @@ function mergeRow(
     operation === "upsert" ||
     command.expectedCount !== 1 ||
     command.queryEnforcement !== undefined ||
-    metadata.foreign_key_guards !== undefined ||
     metadata.row_revision !== undefined
   )
     return undefined;

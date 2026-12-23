@@ -1,4 +1,4 @@
-import { Expr, type Domain } from "@selecto/typescript";
+import { Expr, type Domain, type Expression } from "@selecto/typescript";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
 import {
   levelEngine,
@@ -147,6 +147,41 @@ export async function loadRelatedPairs(
     if (childId !== null && childId !== undefined) pairs.add(parentId, childId);
   }
   return pairs;
+}
+
+const unqualified = (table: string): string => table.slice(table.lastIndexOf(".") + 1);
+
+/**
+ * That the association joins a child to its parent, as a condition of the
+ * statement that changes or deletes the child: what another session commits
+ * before that statement counts. Undefined if the same update writes the join
+ * table too, perhaps before the children, so that only the rows before the
+ * update tell which children it may write.
+ */
+export function relatedCondition(
+  session: Session,
+  parent: Domain,
+  name: string,
+  rel: NormalizedWriteRel,
+  parentId: unknown,
+  written: readonly Domain[],
+): Expression | undefined {
+  const table = parent.associationAt(name)?.through?.table;
+  if (
+    table !== undefined &&
+    written.some((domain) => unqualified(domain.table) === unqualified(table))
+  )
+    return undefined;
+  const child = rel.domain.primaryKey;
+  return Expr.compareAny(
+    "eq",
+    child,
+    levelEngine(session, readOnlyDomain(parent), false).readDomain(),
+    (query) =>
+      query
+        .select(Expr.field(`${name}.${child}`).as("selecto_child"))
+        .where(Expr.eq(rel.parentKey, parentId)),
+  );
 }
 
 /** The children of one parent row in a write, for the conditions that only a query on the parent checks. */

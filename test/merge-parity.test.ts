@@ -863,6 +863,72 @@ for (const c of CASES) {
   );
 }
 
+/** Few enough lines that the planner hashes the new ones and reads them backwards. */
+const FEW =
+  "TRUNCATE lines RESTART IDENTITY; INSERT INTO lines (tenant_id, order_id, sku) SELECT 7, 1, 'old' || i FROM generate_series(1, 25) i; INSERT INTO lines (tenant_id, order_id, sku) VALUES (8, 2, 'other'); ANALYZE lines;";
+for (const [created, updated, deleted, merges] of [
+  [2, 4, 0, 2],
+  [3, 0, 1, 1],
+  [2, 1, 0, 1],
+  [3, 0, 0, 1],
+  [20, 20, 2, 2],
+  // The complete collection: the lines that it leaves out are deleted.
+  [2, 4, "rest", 2],
+  [2, 1, "rest", 2],
+  [3, 0, "rest", 2],
+  [20, 20, "rest", 2],
+  [1, 4, "rest", 1],
+] as const)
+  void test(
+    `new lines take their keys in order: ${created} new, ${updated} changed, ${deleted} deleted`,
+    { skip: !PG_URL },
+    async () => {
+      const create = Array.from({ length: created }, (_, i) => ({
+          sku: `new${i}`,
+        })),
+        update = Array.from({ length: updated }, (_, i) => ({
+          id: i + 1,
+          sku: `ch${i}`,
+        })),
+        full = deleted === "rest";
+      const lines: Doc[] = [...create];
+      update.forEach((row, i) => lines.splice(2 * i, 0, row));
+      const c: Case = {
+        name: "",
+        ddl: FEW,
+        options: { allowDelete: full },
+        lines: full
+          ? lines
+          : {
+              create,
+              update,
+              delete: Array.from({ length: deleted }, (_, i) => ({
+                id: 25 - i,
+              })),
+            },
+        merges,
+      };
+      const kept = full ? 0 : 25 - updated - deleted;
+      for (const major of [undefined, 16]) {
+        const { code, rows, merges: sent } = await run(c, major);
+        assert.equal(code, undefined);
+        assert.deepEqual(
+          (rows as { sku: string }[]).map(({ sku }) => sku),
+          [
+            ...update.map(({ sku }) => sku),
+            ...Array.from(
+              { length: kept },
+              (_, i) => `old${updated + i + 1}`,
+            ),
+            "other",
+            ...create.map(({ sku }) => sku),
+          ],
+        );
+        assert.equal(sent.length, major === undefined ? merges : 0);
+      }
+    },
+  );
+
 void test(
   "a refused child delta leaves the transaction of the host usable",
   { skip: !PG_URL },

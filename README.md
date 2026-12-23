@@ -90,25 +90,38 @@ Sessions with a tenant used to read and write a domain without a tenant column u
 
 These refusals are a `RepoError` with the code `repo_invalid_argument`. Editable cones refuse `selectExpr`, `groupBy` and `distinct`.
 
+## Withheld fields
+
+A field that the domain marks `hidden`, `internal` or `redacted`, in its schema or in the domain's own `columns`, or names in `redact_fields`, is withheld:
+
+- Rows and cones without a selection leave it out.
+- `rows()` still returns such a field of the root or of a to-one relation if host code selects it by name, and `where` and `selectExpr` can read it. Do not pass on names that a caller chose.
+- A cone, and a field of a child collection, cannot select it (`repo_query_not_updatable`). `orderBy` refuses it (`repo_invalid_argument`).
+- A cone still writes it if the domain lets it. A value for a withheld root field is compared with the stored one, which the cone does not show.
+- The primary key of the domain, and the primary and parent key of a selected child collection, must be public (`repo_invalid_argument`).
+
+For a child collection the parent's domain decides, not the child's.
+
 ## How child changes are written
 
 `update()` writes child rows after their parent, in one transaction. Every child row is checked by the child domain's own write contract: enabled operations, field rules, data rules, tenant and required filters, host-bound fields, references and row revisions.
 
 A child also has to stay within the association that relates it to its parent:
 
-- An update or delete of a row that the association no longer joins is refused with `cardinality_mismatch` (409).
+- An update or delete of a row that the association no longer joins is refused with `cardinality_mismatch` (409), also when another session takes the row out of it during the `update()` (`stale_revision` where the child domain requires a row revision).
 - A new or changed row that is stored outside its conditions is refused with `query_rule_violation` (422), and the transaction is rolled back.
 - A new child gives the fixed values of the association's `where` itself. One without them is refused with `repo_missing_required_field` (422) before the first statement.
 - A new child may give its own tenant. A session with a tenant refuses another one than its own with `repo_scope_change_forbidden` (403). An unscoped session stores what it is given, if the rule below allows it.
 - If both domains declare a `tenant_field`, an unscoped session writes only children that have their parent's tenant. A new child then has to give it: one without it is refused with `repo_missing_required_field`, and one with another tenant, or whose parent has none, with `query_rule_violation`.
-- Compared fields, scope keys, a join table and a field that the child's domain does not declare are checked by a query on the parent, which the session must be allowed to read.
+- Compared fields, scope keys, a join table and a field that the child's domain does not declare are checked by a query on the parent, which the session must be allowed to read. The statement that changes or deletes the child contains this query. There are two limits. If the same `update()` also writes the join table, as a collection of its own, the children are compared only before the first child is written. And on PostgreSQL, a role that may delete children but not update them cannot lock the child first: if its delete has to wait for another session's change of that row, it does not see what that session changed in other tables.
 
 Where the child domain declares `row_revision`, an update or delete of a child checks that the row is still the one that the cone was loaded with. If it is not, `update()` is refused with `stale_revision` (412) and nothing is written. PostgreSQL locks the rows for the check. Changes to other children of the same parent are no conflict. In a transaction of the host, a refused `update()` takes back only what it wrote itself.
 
 On PostgreSQL 17 and later, two or more changes to one collection are sent as one `MERGE` when the result is the same as writing the rows one by one. A collection is written one row at a time when:
 
 - its association compares fields, or has scope keys or a join table;
-- its domain has data rules, a required row revision, checked references for an assigned field, or writable relationships of its own;
+- its domain has data rules, a required row revision, a checked reference for an assigned key, or writable relationships of its own;
+- a changed field chooses between several parents, and one of them may be a row of the same table or a new text ends with a space;
 - a value or a filter is more than a plain integer, decimal, boolean, string or date compared for equality, timestamps included, or a changed field is also one of the filters;
 - its table is empty, is not an ordinary table, or has triggers, rules, row security, inheritance or a reference to itself;
 - a delete could cascade, or the order of the rows could decide a unique conflict.

@@ -42,6 +42,28 @@ export interface DiffableCone {
   readonly session?: Pick<Session, "tenant" | "unscoped">;
 }
 
+type Values = Readonly<Record<string, unknown>>;
+type ReadRow = Pick<DiffableCone, "original">;
+
+// Kept beside the cones, so that no property of a cone shows a withheld value.
+const heldValues = new WeakMap<ReadRow, Values>();
+
+/** Keeps stored values of the root that were read with a cone and are not shown. */
+export function holdValues(cone: ReadRow, values: Values): void {
+  heldValues.set(cone, values);
+}
+
+export function valuesHeld(cone: ReadRow): Values | undefined {
+  return heldValues.get(cone);
+}
+
+/** A root value that was read with the cone, shown or not. */
+export function storedValue(cone: ReadRow, field: string): unknown {
+  return Object.hasOwn(cone.original, field)
+    ? cone.original[field]
+    : valuesHeld(cone)?.[field];
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -183,7 +205,7 @@ export function diffCone(
     }
 
     if (tenantField && key === tenantField) {
-      if (!valuesEqual(cone.original[tenantField], newVal)) {
+      if (!valuesEqual(storedValue(cone, tenantField), newVal)) {
         throw new RepoError(
           REPO_ERROR_CODES.SCOPE_CHANGE_FORBIDDEN,
           `cannot modify tenant scope field ${tenantField}`,
@@ -226,7 +248,10 @@ export function diffCone(
       );
     }
 
-    if (!spec.selectedRootFields.has(key)) {
+    if (
+      !spec.selectedRootFields.has(key) &&
+      !spec.withheldFields.includes(key)
+    ) {
       if (!domain.fields.has(key)) {
         throw new RepoError(
           REPO_ERROR_CODES.UNKNOWN_FIELD,
@@ -241,7 +266,8 @@ export function diffCone(
       );
     }
 
-    if (valuesEqual(cone.original[key], newVal)) continue;
+    const stored = storedValue(cone, key);
+    if (stored !== undefined && valuesEqual(stored, newVal)) continue;
 
     if (hostBound.has(key)) {
       throw new RepoError(
@@ -646,7 +672,7 @@ function prepareChildCreate(
       );
     }
     if (key === cs.childKey) {
-      if (!valuesEqual(cone.original[cs.parentKey], val)) {
+      if (!valuesEqual(storedValue(cone, cs.parentKey), val)) {
         throw new RepoError(
           REPO_ERROR_CODES.PARENT_REASSIGNMENT_FORBIDDEN,
           `cannot assign child ${cs.name} to a different parent`,
@@ -657,7 +683,7 @@ function prepareChildCreate(
     }
     if (tenantField && key === tenantField) {
       const parentTenant = parentTenantField
-        ? cone.original[parentTenantField]
+        ? storedValue(cone, parentTenantField)
         : undefined;
       if (parentTenant !== undefined && !valuesEqual(parentTenant, val)) {
         throw new RepoError(
@@ -694,9 +720,8 @@ function prepareChildCreate(
   const binds = cone.policy.bindOnCreate?.[cs.name];
   if (binds) {
     for (const [childField, parentField] of Object.entries(binds)) {
-      if (Object.hasOwn(cone.original, parentField)) {
-        out[childField] = cone.original[parentField];
-      }
+      const value = storedValue(cone, parentField);
+      if (value !== undefined) out[childField] = value;
     }
   }
 
@@ -753,7 +778,10 @@ function diffChildRow(
       checkRimUnchanged(rim.name, origRow[key], val);
       continue;
     }
-    if (!cs.spec.selectedRootFields.has(key)) {
+    if (
+      !cs.spec.selectedRootFields.has(key) &&
+      !cs.spec.withheldFields.includes(key)
+    ) {
       if (!cd.fields.has(key)) {
         throw new RepoError(
           REPO_ERROR_CODES.UNKNOWN_FIELD,
@@ -767,7 +795,7 @@ function diffChildRow(
         { relationship: cs.name, field: key, reason: "not_selected" },
       );
     }
-    if (valuesEqual(origRow[key], val)) continue;
+    if (Object.hasOwn(origRow, key) && valuesEqual(origRow[key], val)) continue;
     if (hostBound.has(key)) {
       throw new RepoError(
         REPO_ERROR_CODES.HOST_BOUND_FIELD,

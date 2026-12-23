@@ -27,6 +27,8 @@ export interface LoadMeta {
   readonly childRevisions: readonly Readonly<
     Record<string, Readonly<Record<string, string>>>
   >[];
+  /** The withheld values of each row of a cone, which are not part of it. */
+  readonly held: readonly Readonly<Record<string, unknown>>[];
 }
 
 export interface LoadQueryOptions {
@@ -53,16 +55,20 @@ export async function loadTree(
   queryOpts: LoadQueryOptions = {},
 ): Promise<{ rows: Record<string, unknown>[]; meta: LoadMeta }> {
   admitReads(session, spec);
-  const { rows, meta } = await loadLevel(
+  const withheld = mode === "cone" ? spec.withheldFields : [];
+  const { rows, links, meta } = await loadLevel(
     session,
     spec,
     mode,
     queryOpts,
     [],
     false,
-    [],
+    withheld,
   );
-  return { rows, meta };
+  const held = links.map((link) =>
+    Object.fromEntries(withheld.map((field) => [field, link[field]])),
+  );
+  return { rows, meta: { ...meta, held } };
 }
 
 async function loadLevel(
@@ -77,7 +83,7 @@ async function loadLevel(
   rows: Record<string, unknown>[];
   /** The `compared` fields of each row that the selection does not have. */
   links: Record<string, unknown>[];
-  meta: LoadMeta;
+  meta: Omit<LoadMeta, "held">;
 }> {
   const linkFields = levelLinks(session, spec, queryOpts, compared);
   // In read-only mode, run on the read-only Engine so GROUP BY, aggregates, and

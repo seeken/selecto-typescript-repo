@@ -2,12 +2,32 @@ import {
   Domain,
   Expr,
   Expression,
+  SelectoRefusalError,
   filterFields,
   type Association,
 } from "@selecto/typescript";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
 
 export type QueryMode = "rows" | "cone";
+
+/** Where a relation is read: the domain a query is for, and the path from its root, dot included. */
+interface Level {
+  readonly root: Domain;
+  readonly path: string;
+}
+
+/**
+ * Whether the root domain hides, internalizes or redacts the field on the path of
+ * the level. A name that the root domain does not declare is no withheld field.
+ */
+function withholds({ root, path }: Level, field: string): boolean {
+  try {
+    return !root.isPublicField(root.fullPath(path + field));
+  } catch (error) {
+    if (error instanceof SelectoRefusalError) return false;
+    throw error;
+  }
+}
 
 export interface RimSpec {
   readonly name: string;
@@ -59,6 +79,11 @@ export interface Spec {
   readonly rootFields: readonly string[];
   /** Fields read to attach child collections and left out of the rows. */
   readonly linkFields: readonly string[];
+  /**
+   * The stored fields that the root domain withholds here. A cone never shows
+   * them, and holds those of its root to compare and copy in a write.
+   */
+  readonly withheldFields: readonly string[];
   readonly selectedRootFields: ReadonlySet<string>;
   readonly rawSelects: readonly Expression[];
   readonly rims: ReadonlyMap<string, RimSpec>;
@@ -72,6 +97,7 @@ export interface SpecQueryInput {
   readonly predicates: readonly Expression[];
   readonly groupBy: readonly string[];
   readonly distinct: boolean;
+  readonly orderBy?: readonly { readonly field: string }[];
 }
 
 export interface ChildDomainRegistry {
@@ -281,6 +307,8 @@ export function buildSpec(
     }
   }
 
+  const top: Level = { root: domain, path: "" };
+  checkPublic(top, q, mode, registry);
   if (q.distinct) checkDistinct(q);
 
   const fields =
@@ -288,9 +316,10 @@ export function buildSpec(
       ? q.selected
       : q.groupBy.length > 0
         ? q.groupBy
-        : [...domain.fields.keys()];
+        : [...domain.fields.keys()].filter((field) => !withholds(top, field));
 
   return buildSpecForDomain(
+    top,
     domain,
     fields,
     q.selectExprs,
@@ -302,6 +331,48 @@ export function buildSpec(
         ? new Set(fields)
         : undefined,
   );
+}
+
+/**
+ * Refuses what a query may not do with a field that the domain withholds. Host
+ * code may still name one of the root or of a to-one relation in read-only rows.
+ */
+function checkPublic(
+  top: Level,
+  { selected, orderBy }: SpecQueryInput,
+  mode: QueryMode,
+  registry?: ChildDomainRegistry,
+): void {
+  const { root } = top;
+  if (root.primaryKey && withholds(top, root.primaryKey)) {
+    throw new RepoError(
+      REPO_ERROR_CODES.INVALID_ARGUMENT,
+      "the domain must declare a public primary key",
+      { domain: root.name },
+    );
+  }
+  const toMany = toManyRelations(root, registry);
+  for (const field of selected) {
+    if (
+      withholds(top, field) &&
+      (mode === "cone" || toMany.has(field.split(".")[0]!))
+    ) {
+      throw new RepoError(
+        REPO_ERROR_CODES.QUERY_NOT_UPDATABLE,
+        `field ${field} is not a public field of this domain`,
+        { field, reason: "private_field_selection" },
+      );
+    }
+  }
+  for (const { field } of orderBy ?? []) {
+    if (withholds(top, field)) {
+      throw new RepoError(
+        REPO_ERROR_CODES.INVALID_ARGUMENT,
+        `field ${field} is not a public field of this domain`,
+        { field },
+      );
+    }
+  }
 }
 
 /** DISTINCT rows are read by grouping on every output, so each has to be a column. */
@@ -378,6 +449,7 @@ export function checkOutputNames(names: Iterable<string>): void {
 }
 
 function buildSpecForDomain(
+  level: Level,
   domain: Domain,
   fields: readonly string[],
   rawExprs: readonly Expression[],
@@ -488,7 +560,22 @@ function buildSpecForDomain(
         { relationship: relName },
       );
     }
+    const below: Level = {
+      root: level.root,
+      path: `${level.path}${relName}.`,
+    };
+    if (
+      withholds(below, wrel.domain.primaryKey) ||
+      withholds(below, wrel.childKey)
+    ) {
+      throw new RepoError(
+        REPO_ERROR_CODES.INVALID_ARGUMENT,
+        `relationship ${relName} needs a public primary key and parent key`,
+        { relationship: relName },
+      );
+    }
     const childSpec = buildSpecForDomain(
+      below,
       wrel.domain,
       subPaths,
       [],
@@ -517,7 +604,7 @@ function buildSpecForDomain(
   for (const child of children.values()) {
     const key = child.parentKey;
     if (rootFields.includes(key) || linkFields.includes(key)) continue;
-    if (mode === "cone") {
+    if (mode === "cone" && !withholds(level, key)) {
       rootFields.push(key);
       continue;
     }
@@ -554,6 +641,10 @@ function buildSpecForDomain(
     primaryKey: pk,
     rootFields,
     linkFields,
+    withheldFields: [...domain.fields.keys()].filter(
+      (field) =>
+        domain.computedValue(field) === undefined && withholds(level, field),
+    ),
     selectedRootFields,
     rawSelects: [...rawExprs],
     rims,
@@ -562,18 +653,23 @@ function buildSpecForDomain(
   };
 }
 
+function toManyRelations(
+  domain: Domain,
+  registry?: ChildDomainRegistry,
+): ReadonlySet<string> {
+  return new Set(
+    [...domain.associations, ...getWriteRelationships(domain, registry)]
+      .filter(([, { cardinality }]) => cardinality === "many")
+      .map(([name]) => name),
+  );
+}
+
 function hasToManyPredicate(
   domain: Domain,
   predicates: readonly Expression[],
   registry?: ChildDomainRegistry,
 ): boolean {
-  const toMany = new Set<string>();
-  for (const [name, assoc] of domain.associations) {
-    if (assoc.cardinality === "many") toMany.add(name);
-  }
-  for (const [name, rel] of getWriteRelationships(domain, registry)) {
-    if (rel.cardinality === "many") toMany.add(name);
-  }
+  const toMany = toManyRelations(domain, registry);
   for (const pred of predicates) {
     for (const field of filterFields(pred)) {
       const dot = field.indexOf(".");

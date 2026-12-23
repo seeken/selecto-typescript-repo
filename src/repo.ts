@@ -4,7 +4,13 @@ import {
   type Domain,
   type Expression,
 } from "@selecto/typescript";
-import { deepClone, type RepoPolicy, type UpdateOptions } from "./diff.js";
+import {
+  deepClone,
+  holdValues,
+  valuesHeld,
+  type RepoPolicy,
+  type UpdateOptions,
+} from "./diff.js";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
 import { loadTree } from "./loader.js";
 import { ConePlan, prepareConeUpdate, writtenRow } from "./plan.js";
@@ -52,6 +58,8 @@ export class Cone {
     rowRevision: string;
     childRevisions: Readonly<Record<string, Readonly<Record<string, string>>>>;
     data: Record<string, unknown>;
+    /** Stored values of withheld fields, which writes are compared with. */
+    held?: Readonly<Record<string, unknown>> | undefined;
   }) {
     this.repo = params.repo;
     this.session = params.session;
@@ -61,6 +69,7 @@ export class Cone {
     this.childRevisions = params.childRevisions;
     this.original = deepClone(params.data);
     this.#data = deepClone(params.data);
+    if (params.held) holdValues(this, params.held);
     Object.freeze(this);
   }
 
@@ -103,6 +112,7 @@ export class Cone {
       rowRevision: this.rowRevision,
       childRevisions: this.childRevisions,
       data: this.#data,
+      held: valuesHeld(this),
     });
   }
 
@@ -110,6 +120,7 @@ export class Cone {
     data: Record<string, unknown>,
     rowRevision: string,
     childRevisions: Readonly<Record<string, Readonly<Record<string, string>>>>,
+    held?: Readonly<Record<string, unknown>>,
   ): Cone {
     return new Cone({
       repo: this.repo,
@@ -119,6 +130,7 @@ export class Cone {
       rowRevision,
       childRevisions,
       data,
+      held,
     });
   }
 }
@@ -317,6 +329,7 @@ export class RepoQuery {
           rowRevision: meta.rootRevisions[i] ?? "",
           childRevisions: meta.childRevisions[i] ?? {},
           data: row,
+          held: meta.held[i],
         }),
     );
   }

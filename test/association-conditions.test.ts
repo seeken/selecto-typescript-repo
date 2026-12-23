@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { Pool } from "pg";
+import { setTimeout as delay } from "node:timers/promises";
+import { Client, Pool } from "pg";
 import { Domain, type Adapter } from "@selecto/typescript";
 import { PostgreSQLAdapter } from "@selecto/typescript/postgresql";
 import { SQLiteAdapter } from "@selecto/typescript/sqlite-sync";
@@ -469,3 +470,148 @@ void test("children whose conditions need a parent that the session may not read
     (error) => effectiveErrorCode(error) === "missing_tenant_scope",
   );
 });
+
+const PICKS = {
+  through: { table: "picks", owner_key: "order_ref", related_key: "item_ref" },
+};
+const UNDECLARED = (item: Doc): void => {
+  delete item.source.columns.kind;
+  item.source.fields = item.source.fields.filter((name: string) => name !== "kind");
+  delete item.writes.fields.kind;
+};
+
+/** Two sessions of PostgreSQL in a schema of their own, and what the first one sends. */
+async function twoSessions(
+  work: (own: Client, other: Client, before: { sent?: ((sql: string) => Promise<unknown>) | undefined }) => Promise<void>,
+): Promise<void> {
+  const schema = `race_${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+    own = new Client({ connectionString: PG_URL }),
+    other = new Client({ connectionString: PG_URL }),
+    before: { sent?: (sql: string) => Promise<unknown> } = {};
+  await own.connect();
+  await other.connect();
+  try {
+    await other.query(`CREATE SCHEMA ${schema}`);
+    for (const client of [own, other])
+      await client.query(`SET search_path TO ${schema}`);
+    const query = own.query.bind(own) as (...args: unknown[]) => unknown;
+    Reflect.set(own, "query", async (...args: unknown[]) => {
+      const [first] = args as [string | { text: string }];
+      await before.sent?.(typeof first === "string" ? first : first.text);
+      return query(...args);
+    });
+    await work(own, other, before);
+  } finally {
+    await own.end();
+    await other.query(`DROP SCHEMA ${schema} CASCADE`);
+    await other.end();
+  }
+}
+
+const RESET = `DROP TABLE IF EXISTS makers, orders, items, parts, picks; ${TABLES}`;
+const RACES = [
+  ["join table", PICKS, undefined, "DELETE FROM picks WHERE item_ref = 1", 3],
+  ["undeclared field", GOODS, UNDECLARED, "UPDATE items SET kind = 'fee' WHERE id = 1", 2],
+] as const;
+const CHANGES = (other: number): Record<string, Doc> => ({
+  update: { update: [{ id: 1, sku: "new" }] },
+  delete: { delete: [{ id: 1 }] },
+  several: { update: [{ id: other, sku: "new" }, { id: 1, sku: "new" }] },
+});
+
+void test(
+  "a child that another session takes out of its association is not written (PostgreSQL)",
+  { skip: !PG_URL },
+  () =>
+    twoSessions(async (own, other, before) => {
+      for (const [name, association, change, leave, second] of RACES) {
+        const orders = repoOf(ordersContract(association, change ?? (() => {}))),
+          session = createSession(new PostgreSQLAdapter(own), { unscoped: true });
+        const items = async (): Promise<unknown[]> =>
+          (await other.query("SELECT * FROM items ORDER BY id")).rows;
+        for (const [kind, changes] of Object.entries(CHANGES(second)))
+          for (const wait of [true, false])
+            for (const leaves of wait ? [true, false] : [true]) {
+              const label = `${name}, ${kind}, waits ${wait}, leaves ${leaves}`;
+              await other.query(RESET);
+              const cone = await orders
+                .query(session)
+                .select("number", "items.sku")
+                .findCone(1);
+              let stored: unknown[] = [];
+              const go = async (): Promise<void> => {
+                if (leaves) await other.query(leave);
+              };
+              let update: Promise<unknown>;
+              if (wait) {
+                // The write waits for the row that the other session holds.
+                await other.query("BEGIN; UPDATE items SET region = 'x' WHERE id = 1");
+                update = cone.update({ items: changes });
+                update.catch(() => {});
+                for (let tries = 0; ; tries += 1) {
+                  assert.ok(tries < 500, "the write does not wait");
+                  const { rows } = await other.query(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid))) AS waits",
+                  );
+                  if (rows[0].waits) break;
+                  await delay(10);
+                }
+                await go();
+                stored = await items();
+                await other.query("COMMIT");
+              } else {
+                // The join row leaves just before the row is locked and written.
+                let left = false;
+                before.sent = async (sql) => {
+                  if (left || !/^SELECT 1 FROM "?items"? WHERE .*FOR UPDATE$/.test(sql)) return;
+                  left = true;
+                  await go();
+                  stored = await items();
+                };
+                update = cone.update({ items: changes });
+              }
+              if (leaves) {
+                await assert.rejects(
+                  update,
+                  (error) =>
+                    effectiveErrorCode(error) === "cardinality_mismatch" &&
+                    httpStatusForError(error) === 409,
+                  label,
+                );
+                assert.ok(stored.length > 0, label);
+                assert.deepEqual(await items(), stored, label);
+              } else {
+                await update;
+                const row = (await items()).find((item) => (item as Doc).id === 1) as Doc;
+                assert.equal(row?.sku, kind === "delete" ? undefined : "new", label);
+              }
+              before.sent = undefined;
+            }
+      }
+    }),
+);
+
+onEachBackend(
+  "one update writes a child and the join row that relates it",
+  async ({ adapter, all }) => {
+    const document = ordersContract(PICKS, () => {});
+    // The join table is a collection of the order too, before or after the items.
+    for (const picks of ["apicks", "zpicks"]) {
+      const doc = structuredClone(document);
+      const pick = contract("picks", { item_ref: "integer", order_ref: "integer" });
+      pick.source.primary_key = "item_ref";
+      relate(doc, picks, pick, { owner: "id", related: "order_ref", cardinality: "many" });
+      const cone = await repoOf(doc)
+        .query(createSession(adapter, { unscoped: true }))
+        .select("number", "items.sku", `${picks}.item_ref`)
+        .findCone(1);
+      const id = picks === "apicks" ? 1 : 3;
+      const after = await cone.update({
+        items: { delete: [{ id }] },
+        [picks]: { delete: [{ item_ref: id }] },
+      });
+      assert.ok(!(after.data().items as Rows).some((item) => item.id === id));
+      assert.deepEqual(await all(`SELECT id FROM items WHERE id = ${id}`), []);
+    }
+  },
+);

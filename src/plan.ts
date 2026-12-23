@@ -10,6 +10,7 @@ import {
 } from "@selecto/typescript";
 import {
   diffCone,
+  storedValue,
   type ChildDelta,
   type DiffResult,
   type UpdateOptions,
@@ -27,6 +28,7 @@ import {
 import {
   WrittenChildren,
   needsJoin,
+  relatedCondition,
   requireFixedFields,
   withParentTenant,
 } from "./related.js";
@@ -58,6 +60,11 @@ type ChildStep =
       readonly engine: Engine;
       readonly merge: MergePlan;
       readonly commands: readonly WriteCommand[];
+      /**
+       * Locks the children whose changed fields choose their parent. A MERGE that
+       * waits for a row goes on with the parents as they were before the wait.
+       */
+      readonly lock: () => Promise<void>;
     }
   | {
       readonly kind: "write";
@@ -71,12 +78,17 @@ function childCommands(
   cone: Cone,
   cs: ChildSpec,
   delta: ChildDelta,
+  related: Expression | undefined,
 ): { inserts: WriteCommand[]; changes: WriteCommand[] } {
   const relation = cs.domain.table;
   const childPk = cs.spec.primaryKey;
-  const parentKeyVal = cone.original[cs.parentKey];
+  const parentKeyVal = storedValue(cone, cs.parentKey);
   const owned = (childId: unknown) =>
-    Expr.all(Expr.eq(childPk, childId), Expr.eq(cs.childKey, parentKeyVal));
+    Expr.all(
+      Expr.eq(childPk, childId),
+      Expr.eq(cs.childKey, parentKeyVal),
+      ...(related ? [related] : []),
+    );
   // `verifyChildRevisions` compares every revision. A domain that requires one
   // wants it on the command too.
   const declared = cs.domain.writes?.row_revision as
@@ -129,9 +141,10 @@ function childCommands(
  */
 async function verifyChildRevisions(
   session: Session,
-  { spec, original, childRevisions }: Cone,
+  cone: Cone,
   diff: DiffResult,
 ): Promise<void> {
+  const { spec, childRevisions } = cone;
   for (const [name, delta] of Object.entries(diff.children)) {
     const cs = spec.children.get(name)!,
       pk = cs.spec.primaryKey,
@@ -143,7 +156,7 @@ async function verifyChildRevisions(
     const held = holdsChildren(session, spec.domain, false, cs.rel);
     const rows = Expr.all(
       Expr.in(pk, ...ids),
-      Expr.eq(cs.childKey, original[cs.parentKey]),
+      Expr.eq(cs.childKey, storedValue(cone, cs.parentKey)),
     );
     if (supportsForShare(session)) {
       const locking = levelEngine(
@@ -196,6 +209,18 @@ async function* childSteps(
       cone,
       cs,
       diff.children[relName]!,
+      joined
+        ? relatedCondition(
+            session,
+            cone.spec.domain,
+            relName,
+            cs.rel,
+            storedValue(cone, cs.parentKey),
+            Object.keys(diff.children).map(
+              (name) => cone.spec.children.get(name)!.domain,
+            ),
+          )
+        : undefined,
     );
     // Beside other changes, a MERGE inserts rows in the planner's order, and
     // new rows take their generated keys in that order. Several inserts
@@ -204,14 +229,34 @@ async function* childSteps(
       inserts.length > 1 ? [inserts, changes] : [[...inserts, ...changes]];
     for (const commands of groups) {
       const merge =
-        adapter && !joined ? await planMerge(engine, commands) : undefined;
+        adapter && !joined ? await planMerge(adapter, engine, commands) : undefined;
       if (merge) {
+        const checked = merge.rows.filter(
+          (row) => row.op === "update" && row.condition !== undefined,
+        );
         yield {
           kind: "merge",
           relationship: relName,
           engine,
           merge,
           commands,
+          lock: async () => {
+            if (checked.length === 0) return;
+            const pk = cs.spec.primaryKey;
+            const locking = levelEngine(
+              session,
+              readOnlyDomain(cs.spec.domain),
+              holdsChildren(session, cone.spec.domain, false, cs.rel),
+            );
+            await locking.all(
+              locking
+                .query()
+                .select(pk)
+                .where(Expr.in(pk, ...checked.map((row) => row.match![pk])))
+                .orderBy(pk)
+                .forUpdate(),
+            );
+          },
         };
         continue;
       }
@@ -228,7 +273,7 @@ async function* childSteps(
  */
 async function executeMerge(
   session: Session,
-  { engine, merge, commands }: ChildStep & { kind: "merge" },
+  { engine, merge, commands, lock }: ChildStep & { kind: "merge" },
 ): Promise<void> {
   const adapter = session.adapter as MergeAdapter;
   // The adapter sends the statement itself, so the write is reported here, as
@@ -246,6 +291,7 @@ async function executeMerge(
           span?.parent?.writeResult("execute", result);
         };
         try {
+          await lock();
           await adapter.executeCompiledDeltaMergeUnsafe(merge.compiled);
           finish("committed");
         } catch (error) {
@@ -264,7 +310,7 @@ async function executeMerge(
  * cone was loaded, that key may have gone to a row of another tenant.
  */
 function rootRow(cone: Cone, diff: DiffResult): Expression {
-  const { spec, session, original } = cone;
+  const { spec, session } = cone;
   const keys = new Set(
     Object.keys(diff.children)
       .map((name) => spec.children.get(name)!)
@@ -277,7 +323,7 @@ function rootRow(cone: Cone, diff: DiffResult): Expression {
     ? identity
     : Expr.all(
         identity,
-        ...[...keys].map((key) => Expr.eq(key, original[key])),
+        ...[...keys].map((key) => Expr.eq(key, storedValue(cone, key))),
       );
 }
 
@@ -513,7 +559,7 @@ export class ConePlan {
             children: new WrittenChildren(
               txSession,
               spec.domain,
-              this.cone.original[parentKey],
+              storedValue(this.cone, parentKey),
               name,
               rel,
             ),
@@ -522,6 +568,7 @@ export class ConePlan {
             created: [] as unknown[],
           };
         });
+      // The statements that write the children decide, but this names the child.
       for (const { children, updated, deleted } of joined)
         await children.match([...updated, ...deleted]);
 
@@ -553,6 +600,7 @@ export class ConePlan {
         reloaded.rows[0]!,
         reloaded.meta.rootRevisions[0] ?? "",
         reloaded.meta.childRevisions[0] ?? {},
+        reloaded.meta.held[0],
       );
     });
   }
