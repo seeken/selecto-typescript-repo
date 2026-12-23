@@ -779,3 +779,144 @@ onEachBackend(
     );
   },
 );
+
+void test("a session's transaction has the session's tenant and no other", async () => {
+  const session = createSession(closed(), { tenant: 7 });
+  for (const tenant of [7, 8, undefined]) {
+    await assert.rejects(
+      session.transaction(async () => assert.fail(), { tenant } as object),
+      code("repo_invalid_argument"),
+    );
+  }
+});
+
+void test(
+  "writes work under a tenant binding with the session's own tenant only (PostgreSQL)",
+  { skip: !PG_URL },
+  async () => {
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const schema = `bound_${suffix}`;
+    const role = `linear_ts_bound_${suffix}`;
+    const pool = new Pool({
+      connectionString: `${PG_URL}${PG_URL.includes("?") ? "&" : "?"}options=-csearch_path=${schema}`,
+      max: 2,
+    });
+    try {
+      await pool.query(`CREATE SCHEMA ${schema}`);
+      await pool.query(TABLES);
+      await pool.query(`CREATE ROLE ${role} NOLOGIN`);
+      await pool.query(`GRANT USAGE ON SCHEMA ${schema} TO ${role}`);
+      await pool.query(`GRANT ALL ON ALL TABLES IN SCHEMA ${schema} TO ${role}`);
+      const version = await pool.query("SHOW server_version_num");
+      const merges = Number(version.rows[0].server_version_num) >= 170000;
+      const adapter = new PostgreSQLAdapter(pool, {
+        allowedRoles: [role],
+        allowedSettings: ["app.tenant_id"],
+        dbContext: "required",
+        tenantBinding: { setting: "app.tenant_id" },
+      });
+      const under = <T>(tenant: string, work: () => Promise<T>): Promise<T> =>
+        adapter.withDBContext(
+          { role, settings: { "app.tenant_id": tenant } },
+          work,
+        );
+      const document = ordersContract();
+      // Items without relationships of their own may go in one MERGE.
+      child(document).writes.relationships = {};
+      const orders = repoOf(document);
+      const mine = createSession(adapter, { tenant: 7 });
+      const load = () =>
+        orders.query(mine).select("status", "items.sku", "items.order_number").findCone(1);
+      const stored = async () =>
+        JSON.stringify([
+          (await pool.query("SELECT * FROM orders ORDER BY id")).rows,
+          (await pool.query("SELECT * FROM items ORDER BY id")).rows,
+        ]);
+      const root = { status: "paid" };
+      const children = {
+        items: {
+          update: [
+            { id: 1, order_number: "x1" },
+            { id: 2, order_number: "x2" },
+          ],
+        },
+      };
+      const cone = await under("7", load);
+      const before = await stored();
+
+      for (const [context, options] of [
+        ["7", { tenant: 8 }],
+        ["7", { unscoped: true }],
+        ["7", { tenant: 7, unscoped: true }],
+        ["8", { tenant: 7 }],
+      ] as const) {
+        const other = createSession(adapter, options);
+        const label = `context ${context}, ${JSON.stringify(options)}`;
+        for (const write of [
+          () => cone.inSession(other).update(root),
+          () => cone.inSession(other).update(children),
+          () => cone.inSession(other).prepareUpdate(children).preview(),
+          () => orders.createCone(other, { id: 9, number: "n9" }),
+          () => other.transaction(async () => assert.fail("it began")),
+        ] as (() => Promise<unknown>)[]) {
+          await assert.rejects(
+            under(context, write),
+            code("db_context_tenant_mismatch"),
+            label,
+          );
+        }
+        assert.equal(await stored(), before, label);
+      }
+      // Without a context nothing is sent either.
+      await assert.rejects(cone.update(root), code("db_context_required"));
+
+      await under("7", async () => {
+        assert.equal((await cone.update(root)).data().status, "paid");
+        const plan = (await load()).prepareUpdate(children);
+        assert.equal(
+          (await plan.preview()).statements.map(({ kind }) => kind).join(),
+          merges ? "anchor,merge" : "anchor,update,update",
+        );
+        assert.deepEqual(
+          ((await plan.execute()).data().items as Rows).map(
+            (item) => item.order_number,
+          ),
+          ["x1", "x2", "n1"],
+        );
+        const created = await orders.createCone(
+          mine,
+          { id: 9, number: "n9", items: [{ id: 90, sku: "new" }] },
+          ["number", "items.sku"],
+        );
+        assert.equal(outline([created.data()]), "n9[new]");
+        // A refused child still names its row, and nothing of the update stays.
+        const current = await load();
+        await assert.rejects(
+          current.update({
+            status: "late",
+            items: {
+              update: [
+                { id: 1, sku: "a3" },
+                { id: 2, sku: "new" },
+              ],
+            },
+          }),
+          code("database_unique_violation"),
+        );
+        await mine.transaction(async (tx) => {
+          const again = await orders
+            .query(tx)
+            .select("status", "items.sku")
+            .findCone(1);
+          assert.equal(outline([again.data()]), "[a b fee]");
+          await again.update({ status: "done" });
+        });
+        assert.equal((await load()).data().status, "done");
+      });
+    } finally {
+      await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      await pool.query(`DROP ROLE IF EXISTS ${role}`);
+      await pool.end();
+    }
+  },
+);

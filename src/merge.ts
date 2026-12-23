@@ -5,6 +5,7 @@ import {
   Expression,
   SelectoRefusalError,
   type Adapter,
+  type TrustedScope,
   type WriteCommand,
 } from "@selecto/typescript";
 import {
@@ -28,6 +29,12 @@ export async function mergeAdapter(
     (await candidate.serverMajor()) >= 17
     ? (candidate as MergeAdapter)
     : undefined;
+}
+
+/** The tenant of an engine, which a tenant binding compares in every operation. */
+export function engineTenant(engine: Engine): Pick<TrustedScope, "tenant"> {
+  const { tenant } = engine.scope;
+  return tenant === undefined ? {} : { tenant };
 }
 
 // Field types a MERGE stores and compares exactly as a single-row statement
@@ -84,8 +91,10 @@ export async function planMerge(
   try {
     // A view has no row identity to look up, which fails the query. The
     // savepoint keeps that failure out of the caller's transaction.
-    const allowed = await adapter.transaction!(() =>
-      tableAllowsMerge(adapter, domain, rows),
+    const tenant = engineTenant(engine);
+    const allowed = await adapter.transaction!(
+      () => tableAllowsMerge(adapter, tenant, domain, rows),
+      tenant,
     );
     return allowed ? compiled : undefined;
   } catch (error) {
@@ -340,6 +349,7 @@ const DEFAULT_COLLATION = 100;
  */
 async function tableAllowsMerge(
   adapter: Adapter,
+  tenant: Pick<TrustedScope, "tenant">,
   domain: Domain,
   rows: readonly DeltaMergeRow[],
 ): Promise<boolean> {
@@ -357,7 +367,7 @@ async function tableAllowsMerge(
     primaryKey: "tableoid",
     fields: { tableoid: "integer" },
   });
-  const catalog = new Engine(COLUMNS, adapter);
+  const catalog = new Engine(COLUMNS, adapter, tenant);
   let query = catalog
     .query()
     .select("attrelid", "attname", "attnum", "attcollation", "type.typname")
@@ -410,7 +420,7 @@ async function tableAllowsMerge(
   if (!updates && !(inserts && deletes)) return true;
   const key = columns.get(domain.primaryKey)?.number;
   const written = new Set([...assigned].map((f) => columns.get(f)!.number));
-  const reader = new Engine(INDEXES, adapter);
+  const reader = new Engine(INDEXES, adapter, tenant);
   const indexes = await reader.all(
     reader
       .query()

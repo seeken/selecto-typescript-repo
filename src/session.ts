@@ -210,11 +210,19 @@ export class Session {
   /**
    * Executes `work` inside one atomic database transaction spanning any number
    * of Selecto domains that share this session's adapter and tenant scope.
+   * An adapter with a `tenantBinding` compares the session's tenant with the
+   * database context before the transaction begins.
    */
   async transaction<T>(
     work: (txSession: Session) => Promise<T>,
-    options?: TransactionOptions,
+    options?: Omit<TransactionOptions, "tenant">,
   ): Promise<T> {
+    if (options && "tenant" in options) {
+      throw new RepoError(
+        REPO_ERROR_CODES.INVALID_ARGUMENT,
+        "a transaction has the tenant of its session: create the session with it",
+      );
+    }
     if (this.inTransaction) {
       return work(this);
     }
@@ -237,16 +245,21 @@ export class Session {
     return adapterTx.call(
       this.adapter,
       () => work(txSession),
-      options,
+      { ...options, ...hostTenant(this) },
     ) as Promise<T>;
   }
 }
 
+/** The tenant that the session's engines and transactions name; an unscoped session names none. */
+function hostTenant(session: Session): { readonly tenant?: TenantValue } {
+  return session.unscoped || session.tenant === undefined
+    ? {}
+    : { tenant: session.tenant };
+}
+
 function boundEngine(session: Session, domain: Domain): Engine {
   const scope: TrustedScope = {
-    ...(!session.unscoped && session.tenant !== undefined
-      ? { tenant: session.tenant }
-      : {}),
+    ...hostTenant(session),
     ...(Object.keys(session.context).length > 0
       ? { context: session.context }
       : {}),

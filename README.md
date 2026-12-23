@@ -38,6 +38,17 @@ const names = await currencies.query(lookups).select("code", "name").rows();
 
 - To write a shared table with a tenant, declare `"writes": {"scope": {"shared": true}}` in its domain. `createCone` then returns the stored root fields from the write itself, without child collections, to-one relations or a row revision, because the session may not read the table. If the domain declares `row_revision`, an update of that cone needs `ifMatch`.
 
+### Database context
+
+With a `tenantBinding` on the PostgreSQL adapter, the session's tenant must be the one in the database context. Reads, `createCone`, `update` and `Session.transaction` name it to the adapter, which refuses another tenant with `db_context_tenant_mismatch` before the first statement. An unscoped session has no tenant to compare, so the binding refuses it.
+
+```ts
+await adapter.withDBContext(
+  { role: "app_user", settings: { "app.tenant_id": "7" } },
+  () => cone.update({ status: "paid" }),
+);
+```
+
 ### Migrating
 
 Sessions with a tenant used to read and write a domain without a tenant column unlimited. For each domain that `missing_tenant_scope` names, choose one of the three ways above. A relationship without `ownership` counts as not owned here.

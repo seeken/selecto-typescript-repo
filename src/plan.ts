@@ -16,6 +16,7 @@ import {
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
 import { loadTree } from "./loader.js";
 import {
+  engineTenant,
   mergeAdapter,
   mergeRetryable,
   planMerge,
@@ -145,7 +146,10 @@ async function executeMerge(
 ): Promise<void> {
   const adapter = session.adapter as MergeAdapter;
   try {
-    await adapter.transaction!(() => adapter.executeCompiledDeltaMergeUnsafe(merge));
+    await adapter.transaction!(
+      () => adapter.executeCompiledDeltaMergeUnsafe(merge),
+      engineTenant(engine),
+    );
   } catch (error) {
     if (!mergeRetryable(error)) throw error;
     for (const command of commands) await engine.executeWrite(command);
