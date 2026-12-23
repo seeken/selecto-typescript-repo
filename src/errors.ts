@@ -18,6 +18,7 @@ export const REPO_ERROR_CODES = Object.freeze({
   UNKNOWN_RELATIONSHIP: "repo_unknown_relationship",
   QUERY_NOT_UPDATABLE: "repo_query_not_updatable",
   INVALID_ARGUMENT: "repo_invalid_argument",
+  INVALID_VALUE: "invalid_value",
   INVALID_IDENTITY: "repo_invalid_identity",
   MISSING_REQUIRED_FIELD: "repo_missing_required_field",
   STALE_REVISION: "stale_revision",
@@ -107,6 +108,7 @@ export function httpStatusForError(error: unknown): number {
     case REPO_ERROR_CODES.QUERY_NOT_UPDATABLE:
     case REPO_ERROR_CODES.INVALID_ROW_REVISION:
     case REPO_ERROR_CODES.MISSING_REQUIRED_FIELD:
+    case REPO_ERROR_CODES.INVALID_VALUE:
     case "data_rule_failed":
     case "invalid_write":
     case "invalid_write_graph":

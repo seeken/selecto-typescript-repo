@@ -2,6 +2,7 @@ import type { Domain } from "@selecto/typescript";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
 import { canonicalId } from "./loader.js";
 import { getWriteRelationships, type ChildSpec, type Spec } from "./spec.js";
+import { checkValue, checkValues } from "./value.js";
 
 export interface RepoPolicy {
   readonly modes?: Readonly<Record<string, readonly string[]>>;
@@ -255,6 +256,7 @@ export function diffCone(
       );
     }
 
+    checkValue(domain, key, newVal);
     rootSet[key] = newVal;
   }
 
@@ -694,6 +696,7 @@ function prepareChildCreate(
     }
   }
 
+  checkValues(cd, out, cs.name);
   return out;
 }
 
@@ -775,6 +778,7 @@ function diffChildRow(
         { relationship: cs.name, field: key },
       );
     }
+    checkValue(cd, key, val, cs.name);
     patch[key] = val;
   }
 

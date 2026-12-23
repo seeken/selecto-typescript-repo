@@ -10,6 +10,7 @@ import { loadTree } from "./loader.js";
 import { ConePlan, prepareConeUpdate } from "./plan.js";
 import type { Session } from "./session.js";
 import { buildSpec, getWriteRelationships, type Spec } from "./spec.js";
+import { checkValues } from "./value.js";
 
 /**
  * Editable governed cone loaded from a Selecto query.
@@ -412,6 +413,7 @@ export class Repo {
               }
             }
           }
+          checkValues(rel.domain, copy, k);
           items.push(copy);
         }
         nestedCreates.push({ relName: k, items });
@@ -419,6 +421,8 @@ export class Repo {
       }
       rootAttrs[k] = v;
     }
+
+    checkValues(this.domain, rootAttrs);
 
     return session.transaction(async (txSession) => {
       const rootEngine = txSession.engine(this.domain);

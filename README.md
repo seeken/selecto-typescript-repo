@@ -33,6 +33,8 @@ Several new rows beside updates or deletes get a `MERGE` of their own, so that g
 
 `preview()` returns the writes `execute()` sends, in order. It leaves out the single-row statements of such a retry, and the `RETURNING` columns with which the runtime checks a written row against its required filters.
 
+An object or list given for a scalar field, or as an element of an array of scalars, is refused with `invalid_value` (422) before the first write, for the root and for every child; `prepareUpdate()` refuses it too. JSON fields take objects and lists, and a `Mutation` is a value of any field.
+
 ## Web Fetch HTTP Helpers (`@selecto/typescript-repo/http`)
 
 Zero-dependency `Request` / `Response` helpers (`fetchIfMatch`, `formatETag`, `coneResponse`, `rowsResponse`, `previewResponse`, `errorResponse`) that work in Node.js, Hono, Next.js App Router, Cloudflare Workers, Deno, and Bun.
