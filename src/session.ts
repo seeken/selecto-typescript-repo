@@ -131,10 +131,44 @@ export type TenantValue = string | number | bigint;
 export interface SessionOptions {
   readonly tenant?: TenantValue;
   readonly unscoped?: boolean;
-  readonly context?: Readonly<Record<string, unknown>>;
+  readonly context?: SessionContext;
 }
 
-function isBlankTenant(value: unknown): boolean {
+/**
+ * The trusted user or actor of a session. Fields that the domain declares in
+ * `writes.host_bound_fields` with a source such as `["context", "actor_id"]`
+ * take their value from here, never from a caller's row.
+ */
+export type SessionContext = Pick<TrustedScope, "user_id" | "actor_id">;
+
+/** A copy of the context, without anything that an engine would refuse only later. */
+function sessionContext(input: unknown): SessionContext {
+  const refuse = (message: string, details = {}): never => {
+    throw new RepoError(REPO_ERROR_CODES.INVALID_ARGUMENT, message, details);
+  };
+  if (input === undefined || input === null) return Object.freeze({});
+  if (typeof input !== "object" || Array.isArray(input))
+    return refuse("the session's context must be an object");
+  const context: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (key !== "user_id" && key !== "actor_id")
+      refuse(
+        `the session's context takes user_id and actor_id, not ${key}` +
+          (key === "tenant" ? "; give the tenant as the option tenant" : ""),
+        { key },
+      );
+    if (value === undefined) continue;
+    if (isBlank(value))
+      refuse(
+        `${key} in the session's context must be a non-empty string or an integer`,
+        { key },
+      );
+    context[key] = value;
+  }
+  return Object.freeze(context);
+}
+
+function isBlank(value: unknown): boolean {
   if (value === undefined || value === null) return true;
   if (typeof value === "string") return value.trim().length === 0;
   if (typeof value === "number") return !Number.isSafeInteger(value);
@@ -156,7 +190,7 @@ export class Session {
   readonly adapter: Adapter;
   readonly tenant?: TenantValue;
   readonly unscoped: boolean;
-  readonly context: Readonly<Record<string, unknown>>;
+  readonly context: SessionContext;
   readonly inTransaction: boolean;
 
   constructor(
@@ -171,7 +205,7 @@ export class Session {
       );
     }
     const unscoped = options.unscoped === true;
-    if (!unscoped && isBlankTenant(options.tenant)) {
+    if (!unscoped && isBlank(options.tenant)) {
       throw new RepoError(
         REPO_ERROR_CODES.MISSING_TENANT,
         "session requires a tenant context unless { unscoped: true } is set",
@@ -181,7 +215,7 @@ export class Session {
     this.adapter = adapter;
     this.tenant = options.tenant;
     this.unscoped = unscoped;
-    this.context = Object.freeze({ ...(options.context ?? {}) });
+    this.context = sessionContext(options.context);
     this.inTransaction = inTransaction;
     Object.freeze(this);
   }
@@ -260,9 +294,7 @@ function hostTenant(session: Session): { readonly tenant?: TenantValue } {
 function boundEngine(session: Session, domain: Domain): Engine {
   const scope: TrustedScope = {
     ...hostTenant(session),
-    ...(Object.keys(session.context).length > 0
-      ? { context: session.context }
-      : {}),
+    ...session.context,
   };
   return new Engine(domain, session.adapter, scope);
 }

@@ -10,6 +10,7 @@ export {
 export {
   Session,
   createSession,
+  type SessionContext,
   type SessionOptions,
   type TenantValue,
 } from "./session.js";

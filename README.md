@@ -38,6 +38,16 @@ const names = await currencies.query(lookups).select("code", "name").rows();
 
 - To write a shared table with a tenant, declare `"writes": {"scope": {"shared": true}}` in its domain. `createCone` then returns the stored root fields from the write itself, without child collections, to-one relations or a row revision, because the session may not read the table. If the domain declares `row_revision`, an update of that cone needs `ifMatch`.
 
+### User and actor
+
+A session may carry the trusted user or actor. Fields that a domain declares in `writes.host_bound_fields` take their value from it, in the root and in child rows, and a caller cannot set them:
+
+```ts
+const session = createSession(adapter, { tenant: 7, context: { actor_id: 42 } });
+```
+
+With `"created_by": {"mode": "created_by", "source": ["context", "actor_id"]}`, a new row stores 42. The context takes `user_id` and `actor_id`, each a non-empty string or an integer. Anything else is refused with `repo_invalid_argument` when the session is created.
+
 ### Database context
 
 With a `tenantBinding` on the PostgreSQL adapter, the session's tenant must be the one in the database context. Reads, `createCone`, `update` and `Session.transaction` name it to the adapter, which refuses another tenant with `db_context_tenant_mismatch` before the first statement. An unscoped session has no tenant to compare, so the binding refuses it.

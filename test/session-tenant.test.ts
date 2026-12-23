@@ -920,3 +920,95 @@ void test(
     }
   },
 );
+
+void test("a session refuses a context that it cannot use", () => {
+  for (const context of [
+    { locale: "de" },
+    { tenant: 7 },
+    { actor_id: "" },
+    { actor_id: " " },
+    { user_id: 1.5 },
+    { user_id: null },
+    { user_id: { id: 1 } },
+    [1],
+    "actor",
+  ] as object[]) {
+    assert.throws(
+      () => createSession(closed(), { tenant: 7, context }),
+      code("repo_invalid_argument"),
+      JSON.stringify(context),
+    );
+  }
+  const session = createSession(closed(), {
+    tenant: 7,
+    context: { actor_id: 5n, user_id: undefined } as object,
+  });
+  assert.deepEqual(session.context, { actor_id: 5n });
+});
+
+onEachBackend(
+  "host-bound fields of the root and of children come from the session's context",
+  async ({ adapter, all }) => {
+    const document = ordersContract();
+    document.writes.host_bound_fields = {
+      customer_id: { mode: "created_by", source: ["context", "user_id"] },
+    };
+    const items = child(document);
+    items.writes.host_bound_fields = {
+      customer_id: { mode: "modified_by", source: ["context", "actor_id"] },
+    };
+    items.writes.relationships = {};
+    // The column holds an actor here, not a customer.
+    for (const domain of [document, items]) {
+      delete domain.source.associations.customer;
+      delete domain.joins.customer;
+    }
+    const orders = repoOf(document);
+    const as = (actor: number | string) =>
+      createSession(adapter, {
+        tenant: 7,
+        context: { user_id: 41, actor_id: actor },
+      });
+    const actors = async () =>
+      (
+        await all("SELECT id, customer_id FROM items WHERE order_id = 9 ORDER BY id")
+      ).map((row) => `${String(row.id)}:${String(row.customer_id)}`);
+
+    const session = as(42);
+    const cone = await orders.createCone(
+      session,
+      {
+        id: 9,
+        number: "n9",
+        items: [
+          { id: 90, order_number: "x" },
+          { id: 91, order_number: "x" },
+        ],
+      },
+      ["status", "items.order_number"],
+    );
+    assert.equal(
+      Number((await all("SELECT customer_id FROM orders WHERE id = 9"))[0]!.customer_id),
+      41,
+    );
+    assert.deepEqual(await actors(), ["90:42", "91:42"]);
+
+    const later = as(43);
+    await later.transaction((tx) =>
+      cone.inSession(tx).update({
+        status: "seen",
+        items: {
+          update: [
+            { id: 90, order_number: "y" },
+            { id: 91, order_number: "y" },
+          ],
+        },
+      }),
+    );
+    assert.deepEqual(await actors(), ["90:43", "91:43"]);
+    await assert.rejects(
+      orders.createCone(session, { id: 10, customer_id: 1 }),
+      code("host_bound_field"),
+    );
+  },
+);
