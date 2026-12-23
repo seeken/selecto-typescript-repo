@@ -8,7 +8,11 @@ import { deepClone, type RepoPolicy, type UpdateOptions } from "./diff.js";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
 import { loadTree } from "./loader.js";
 import { ConePlan, prepareConeUpdate, writtenRow } from "./plan.js";
-import { WrittenChildren, requireFixedFields } from "./related.js";
+import {
+  WrittenChildren,
+  requireFixedFields,
+  withChildTenant,
+} from "./related.js";
 import {
   admitRead,
   admitReads,
@@ -439,7 +443,7 @@ export class Repo {
             }
           }
           checkValues(rel.domain, copy, k);
-          items.push(copy);
+          items.push(withChildTenant(session, k, rel.domain, copy));
         }
         nestedCreates.push({ relName: k, items });
         continue;

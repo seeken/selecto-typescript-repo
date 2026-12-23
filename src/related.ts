@@ -8,6 +8,39 @@ import {
 import type { NormalizedWriteRel } from "./spec.js";
 import { canonicalId } from "./value.js";
 
+/**
+ * Checks the tenant that a caller gave a new child, and returns the child as it
+ * is written: a session's tenant is stored by the session, and another one is
+ * refused. An unscoped session stores what the caller gave.
+ */
+export function withChildTenant(
+  session: Pick<Session, "tenant" | "unscoped">,
+  name: string,
+  child: Domain,
+  row: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const out = { ...row };
+  const fields = new Set([child.tenantField, child.writeTenantScope?.field]);
+  for (const field of fields) {
+    if (session.unscoped || field === undefined || !Object.hasOwn(out, field))
+      continue;
+    const given = out[field];
+    if (
+      given === null ||
+      given === undefined ||
+      canonicalId(given) !== canonicalId(session.tenant)
+    ) {
+      throw new RepoError(
+        REPO_ERROR_CODES.SCOPE_CHANGE_FORBIDDEN,
+        `cannot set cross-tenant scope on child ${name}`,
+        { relationship: name, field },
+      );
+    }
+    delete out[field];
+  }
+  return out;
+}
+
 /** The parent keys and child primary keys that an association joins. */
 export class RelatedPairs {
   readonly #children = new Map<string, Set<string>>();

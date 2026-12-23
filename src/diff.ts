@@ -1,5 +1,7 @@
 import type { Domain } from "@selecto/typescript";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
+import { withChildTenant } from "./related.js";
+import type { Session } from "./session.js";
 import { getWriteRelationships, type ChildSpec, type Spec } from "./spec.js";
 import { canonicalId, checkValue, checkValues } from "./value.js";
 
@@ -36,6 +38,8 @@ export interface DiffableCone {
   readonly policy: RepoPolicy;
   readonly rowRevision: string;
   readonly original: Readonly<Record<string, unknown>>;
+  /** Whose tenant new children have. Without one, a given tenant is kept as in an unscoped session. */
+  readonly session?: Pick<Session, "tenant" | "unscoped">;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -619,9 +623,11 @@ function diffExplicitDelta(
 function prepareChildCreate(
   cone: DiffableCone,
   cs: ChildSpec,
-  item: Record<string, unknown>,
+  given: Record<string, unknown>,
 ): Record<string, unknown> {
   const cd = cs.domain;
+  const session = cone.session ?? { unscoped: true };
+  const item = withChildTenant(session, cs.name, cd, given);
   const pk = cs.spec.primaryKey;
   const tenantField = tenantFieldFor(cd);
   const parentTenantField = tenantFieldFor(cone.spec.domain);
@@ -660,7 +666,6 @@ function prepareChildCreate(
           { relationship: cs.name, field: key },
         );
       }
-      continue;
     }
     if (hostBound.has(key)) {
       throw new RepoError(
