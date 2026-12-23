@@ -753,3 +753,29 @@ onEachBackend(
     );
   },
 );
+
+onEachBackend(
+  "compared fields limit children below a parent without a tenant column",
+  async ({ adapter }) => {
+    const document = ordersContract();
+    const items = child(document);
+    items.source.associations.notes = {
+      queryable: "notes",
+      owner_key: "id",
+      related_key: "item_id",
+      cardinality: "many",
+      conditions: [{ left: "id", op: "eq", right: "id" }],
+    };
+    items.schemas.notes = structuredClone(child(items, "notes").source);
+    const query = repoOf(document)
+      .query(createSession(adapter, { tenant: 7 }))
+      .select("number", "items.sku", "items.notes.body")
+      .orderBy("id");
+    const want = "n1[a[own a] b[own b] fee[]] n2[c[]] n3[]";
+    assert.equal(outline(await query.rows()), want);
+    assert.equal(
+      outline((await query.cones()).map((cone) => cone.data())),
+      want,
+    );
+  },
+);

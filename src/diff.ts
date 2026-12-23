@@ -1,8 +1,7 @@
 import type { Domain } from "@selecto/typescript";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
-import { canonicalId } from "./loader.js";
 import { getWriteRelationships, type ChildSpec, type Spec } from "./spec.js";
-import { checkValue, checkValues } from "./value.js";
+import { canonicalId, checkValue, checkValues } from "./value.js";
 
 export interface RepoPolicy {
   readonly modes?: Readonly<Record<string, readonly string[]>>;

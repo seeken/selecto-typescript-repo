@@ -49,6 +49,7 @@ Sessions with a tenant used to read and write a domain without a tenant column u
 - `distinct()` returns each combination of the selected fields once, and `limit` counts those rows. It works on root fields, to-one association fields and `Expr.field(...)`, and it can be ordered only by selected fields. It refuses computed and aggregate expressions, and `groupBy`.
 - Every output needs its own name. Two outputs of one name are refused with an error that names it; rename one with `.as(...)`.
 - Child collections are attached through the relationship's parent key, which is read but not returned when it is not selected. A grouped query has to group by that key, a `distinct` query has to select it, and an aggregate over all rows cannot have child collections.
+- Child collections hold the rows that the parent's association joins, including its `where`, `conditions`, scope keys and join table. Editable cones hold the same rows.
 - `row()` and `cone()` fail when more than one row matches. `limit(1)` takes the first row instead.
 
 These refusals are a `RepoError` with the code `repo_invalid_argument`. Editable cones refuse `selectExpr`, `groupBy` and `distinct`.
@@ -57,8 +58,16 @@ These refusals are a `RepoError` with the code `repo_invalid_argument`. Editable
 
 `update()` writes child rows after their parent, in one transaction. Every child row is checked by the child domain's own write contract: enabled operations, field rules, data rules, tenant and required filters, host-bound fields, references and row revisions.
 
+A child also has to stay within the association that relates it to its parent:
+
+- An update or delete of a row that the association no longer joins is refused with `cardinality_mismatch` (409).
+- A new or changed row that is stored outside its conditions is refused with `query_rule_violation` (422), and the transaction is rolled back.
+- A new child gives the fixed values of the association's `where` itself. One without them is refused with `repo_missing_required_field` (422) before the first statement.
+- Compared fields, scope keys, a join table and a field that the child's domain does not declare are checked by a query on the parent, which the session must be allowed to read.
+
 On PostgreSQL 17 and later, two or more changes to one collection are sent as one `MERGE` when the result is the same as writing the rows one by one. A collection is written one row at a time when:
 
+- its association compares fields, or has scope keys or a join table;
 - its domain has data rules, a required row revision, checked references for an assigned field, or writable relationships of its own;
 - a value or a filter is more than a plain integer, decimal, boolean, string or date compared for equality, timestamps included, or a changed field is also one of the filters;
 - its table is empty, is not an ordinary table, or has triggers, rules, row security, inheritance or a reference to itself;

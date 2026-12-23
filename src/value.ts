@@ -64,3 +64,12 @@ export function checkValues(
   for (const [field, value] of Object.entries(row))
     checkValue(domain, field, value, relationship);
 }
+
+export function canonicalId(value: unknown): string {
+  if (value === null || value === undefined) return "<null>";
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "number") {
+    return Number.isInteger(value) ? String(value) : String(value);
+  }
+  return String(value);
+}

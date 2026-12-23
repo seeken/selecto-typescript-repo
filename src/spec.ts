@@ -1,5 +1,6 @@
 import {
   Domain,
+  Expr,
   Expression,
   filterFields,
   type Association,
@@ -21,6 +22,14 @@ export interface NormalizedWriteRel {
   readonly ownership: string;
   /** Each child row belongs to one parent row, by the key the relationship declares. */
   readonly owned: boolean;
+  /** Child fields to which the association gives one value; `domain` requires those values. */
+  readonly fixed: readonly string[];
+  /**
+   * The association has conditions that `domain` cannot express: compared
+   * fields, scope keys, a join table, or a field it does not declare. Only a
+   * query on the parent tells which rows it relates.
+   */
+  readonly joined: boolean;
   readonly allowedOps: readonly string[];
   readonly parentKey: string;
   readonly childKey: string;
@@ -103,6 +112,41 @@ function ownedByKey(
   );
 }
 
+/**
+ * The child domain limited by the association's fixed conditions, so that every
+ * read, match and stored row of the child satisfies them.
+ */
+function relatedDomain(
+  child: Domain,
+  association: Association | undefined,
+): Pick<NormalizedWriteRel, "domain" | "fixed" | "joined"> {
+  if (!association) return { domain: child, fixed: [], joined: false };
+  const conditions = Object.entries(association.where);
+  // A list compares the field with another one.
+  const fixed = conditions.filter(
+    ([field, value]) => child.fields.has(field) && !Array.isArray(value),
+  );
+  return {
+    domain:
+      fixed.length === 0
+        ? child
+        : child.withRequiredPredicate(
+            Expr.all(
+              ...fixed.map(([field, value]) =>
+                value === null ? Expr.isNull(field) : Expr.eq(field, value),
+              ),
+            ),
+          ),
+    fixed: fixed.map(([field]) => field),
+    joined:
+      fixed.length < conditions.length ||
+      (association.conditions?.length ?? 0) > 0 ||
+      association.through !== undefined ||
+      (association.sourceScopeKey !== undefined &&
+        association.scopeInferred !== true),
+  };
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -176,7 +220,7 @@ export function getWriteRelationships(
       childKey,
       identityFields,
       ...(maxItems === undefined ? {} : { maxItems }),
-      domain: childDomain,
+      ...relatedDomain(childDomain, assoc),
     });
   }
   return out;

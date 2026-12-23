@@ -198,7 +198,7 @@ export class Session {
         "engine requires a validated Selecto Domain",
       );
     }
-    if (!canRead(this, domain)) refuseMissingTenantColumn(domain, false);
+    admitRead(this, domain);
     return boundEngine(this, domain);
   }
 
@@ -286,10 +286,14 @@ export function holdsChildren(
   return hasTenantScope(parent) || (held && !parent.writeShared);
 }
 
+/** Refuses a domain that the session may not read. */
+export function admitRead(session: Session, domain: Domain): void {
+  if (!canRead(session, domain)) refuseMissingTenantColumn(domain, false);
+}
+
 /** Refuses a selection that reads a domain the tenant does not limit, before the first statement. */
 export function admitReads(session: Session, spec: Spec, held = false): void {
-  if (!held && !canRead(session, spec.domain))
-    refuseMissingTenantColumn(spec.domain, false);
+  if (!held) admitRead(session, spec.domain);
   for (const child of spec.children.values()) {
     admitReads(
       session,

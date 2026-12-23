@@ -21,8 +21,10 @@ import {
   planMerge,
   type MergeAdapter,
 } from "./merge.js";
+import { WrittenChildren, requireFixedFields } from "./related.js";
 import type { Cone } from "./repo.js";
 import {
+  admitRead,
   canRead,
   childWriteEngine,
   holdsChildren,
@@ -47,6 +49,7 @@ type ChildStep =
     }
   | {
       readonly kind: "write";
+      readonly relationship: string;
       readonly engine: Engine;
       readonly command: WriteCommand;
     };
@@ -70,6 +73,7 @@ function childCommands(
           relation,
           assignments: { ...row, [cs.childKey]: parentKeyVal },
           expectedCount: 1,
+          ...(cs.rel.joined ? { metadata: { returning: [childPk] } } : {}),
         }),
     ),
     changes: [
@@ -117,12 +121,16 @@ async function* childSteps(
     const groups =
       inserts.length > 1 ? [inserts, changes] : [[...inserts, ...changes]];
     for (const commands of groups) {
-      const merge = adapter && (await planMerge(adapter, engine, commands));
+      const merge =
+        adapter && !cs.rel.joined
+          ? await planMerge(adapter, engine, commands)
+          : undefined;
       if (merge) {
         yield { kind: "merge", engine, merge, commands };
         continue;
       }
-      for (const command of commands) yield { kind: "write", engine, command };
+      for (const command of commands)
+        yield { kind: "write", relationship: relName, engine, command };
     }
   }
 }
@@ -300,7 +308,10 @@ export class ConePlan {
     // What the session may not write is refused before the first statement.
     writeEngine(session, spec.domain);
     for (const name of Object.keys(this.diff.children)) {
-      childWriteEngine(session, spec.domain, spec.children.get(name)!.rel);
+      const { rel } = spec.children.get(name)!;
+      childWriteEngine(session, spec.domain, rel);
+      requireFixedFields(name, rel, this.diff.children[name]!.create);
+      if (rel.joined) admitRead(session, spec.domain);
     }
 
     return session.transaction(async (txSession) => {
@@ -363,10 +374,40 @@ export class ConePlan {
         }
       }
 
+      const joined = Object.entries(this.diff.children)
+        .filter(([name]) => spec.children.get(name)!.rel.joined)
+        .map(([name, delta]) => {
+          const { rel, parentKey, spec: child } = spec.children.get(name)!;
+          return {
+            name,
+            children: new WrittenChildren(
+              txSession,
+              spec.domain,
+              this.cone.original[parentKey],
+              name,
+              rel,
+            ),
+            updated: delta.update.map((patch) => patch[child.primaryKey]),
+            deleted: delta.delete.map((patch) => patch[child.primaryKey]),
+            created: [] as unknown[],
+          };
+        });
+      for (const { children, updated, deleted } of joined)
+        await children.match([...updated, ...deleted]);
+
       for await (const step of childSteps(txSession, this.cone, this.diff)) {
-        if (step.kind === "merge") await executeMerge(txSession, step);
-        else await step.engine.executeWrite(step.command);
+        if (step.kind === "merge") {
+          await executeMerge(txSession, step);
+          continue;
+        }
+        const { values } = await step.engine.executeWrite(step.command);
+        if (step.command.operation !== "insert") continue;
+        joined
+          .find(({ name }) => name === step.relationship)
+          ?.created.push(values?.[step.engine.domain.primaryKey]);
       }
+      for (const { children, updated, created } of joined)
+        await children.stored([...updated, ...created]);
 
       const reloaded = await loadTree(txSession, this.cone.spec, "cone", {
         predicates: [Expr.eq(pk, this.cone.id)],

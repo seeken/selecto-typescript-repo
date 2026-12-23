@@ -4,6 +4,7 @@ import {
   type Order,
   type QueryResult,
 } from "@selecto/typescript";
+import { loadRelatedPairs } from "./related.js";
 import {
   admitReads,
   holdsChildren,
@@ -17,6 +18,7 @@ import {
   type RimSpec,
   type Spec,
 } from "./spec.js";
+import { canonicalId } from "./value.js";
 
 export interface LoadMeta {
   readonly rootRevisions: readonly string[];
@@ -211,12 +213,25 @@ async function loadLevel(
       [Expr.in(cs.childKey, ...parentIds)],
       holdsChildren(session, spec.domain, held, cs.rel),
     );
+    const related =
+      cs.rel.joined && childRes.rows.length > 0
+        ? await loadRelatedPairs(
+            session,
+            spec.domain,
+            held,
+            relName,
+            cs.rel,
+            parentIds,
+          )
+        : undefined;
 
     const grouped = new Map<string, Record<string, unknown>[]>();
     const groupedRevs = new Map<string, Record<string, string>>();
 
     for (let idx = 0; idx < childRes.rows.length; idx++) {
       const cr = childRes.rows[idx]!;
+      if (related && !related.has(cr[cs.childKey], cr[cs.spec.primaryKey]))
+        continue;
       const fkKey = canonicalId(cr[cs.childKey]);
       let bucket = grouped.get(fkKey);
       if (!bucket) {
@@ -378,13 +393,4 @@ function collapseAllNull(
     }
   }
   return allNull ? null : record;
-}
-
-export function canonicalId(value: unknown): string {
-  if (value === null || value === undefined) return "<null>";
-  if (typeof value === "bigint") return value.toString();
-  if (typeof value === "number") {
-    return Number.isInteger(value) ? String(value) : String(value);
-  }
-  return String(value);
 }

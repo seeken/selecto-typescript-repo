@@ -111,6 +111,7 @@ export function httpStatusForError(error: unknown): number {
     case REPO_ERROR_CODES.MISSING_REQUIRED_FIELD:
     case REPO_ERROR_CODES.INVALID_VALUE:
     case "data_rule_failed":
+    case "query_rule_violation":
     case "invalid_write":
     case "invalid_write_graph":
     case "invalid_graph":

@@ -8,7 +8,9 @@ import { deepClone, type RepoPolicy, type UpdateOptions } from "./diff.js";
 import { REPO_ERROR_CODES, RepoError } from "./errors.js";
 import { loadTree } from "./loader.js";
 import { ConePlan, prepareConeUpdate, writtenRow } from "./plan.js";
+import { WrittenChildren, requireFixedFields } from "./related.js";
 import {
+  admitRead,
   admitReads,
   canRead,
   childWriteEngine,
@@ -450,9 +452,11 @@ export class Repo {
     // What cannot be written or read back is refused before the first statement.
     writeEngine(session, this.domain);
     const childKeys = new Set<string>();
-    for (const { relName } of nestedCreates) {
+    for (const { relName, items } of nestedCreates) {
       const rel = writeRels.get(relName)!;
       childWriteEngine(session, this.domain, rel);
+      requireFixedFields(relName, rel, items);
+      if (rel.joined && items.length > 0) admitRead(session, this.domain);
       if (holdsChildren(session, this.domain, false, rel))
         childKeys.add(rel.parentKey);
     }
@@ -512,16 +516,28 @@ export class Repo {
             { domain: this.domain.name, relationship: relName },
           );
         }
+        const childPk = rel.domain.primaryKey;
+        const created: unknown[] = [];
         for (const item of items) {
-          await childEngine.executeWrite(
+          const { values } = await childEngine.executeWrite(
             new WriteCommand({
               operation: "insert",
               relation: rel.domain.table,
               assignments: { ...item, [rel.childKey]: parentKeyVal },
               expectedCount: 1,
+              ...(rel.joined ? { metadata: { returning: [childPk] } } : {}),
             }),
           );
+          created.push(values?.[childPk]);
         }
+        if (rel.joined && items.length > 0)
+          await new WrittenChildren(
+            txSession,
+            this.domain,
+            parentKeyVal,
+            relName,
+            rel,
+          ).stored(created);
       }
 
       if (!reload) {
