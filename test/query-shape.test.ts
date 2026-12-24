@@ -205,6 +205,7 @@ void test("the read-only copy of a domain keeps every part a read depends on", a
       "write scope",
       new Domain(
         ordersInput({
+          tenantField: "region",
           writes: {
             ...ordersInput().writes,
             scope: { tenant: { required: true, field: "region" } },
@@ -213,6 +214,7 @@ void test("the read-only copy of a domain keeps every part a read depends on", a
       ),
       new Domain(
         ordersInput({
+          tenantField: "region",
           writes: { scope: { tenant: { required: true, field: "region" } } },
         }),
       ),
