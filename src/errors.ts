@@ -124,6 +124,9 @@ export function httpStatusForError(error: unknown): number {
       return 400;
     case "query_timeout":
       return 504;
+    // Never 503: the write may have been saved.
+    case "transaction_outcome_unknown":
+      return 500;
     default:
       return 500;
   }

@@ -136,6 +136,8 @@ An object or list given for a scalar field, or as an element of an array of scal
 
 Zero-dependency `Request` / `Response` helpers (`fetchIfMatch`, `formatETag`, `coneResponse`, `rowsResponse`, `previewResponse`, `errorResponse`) that work in Node.js, Hono, Next.js App Router, Cloudflare Workers, Deno, and Bun.
 
+`errorResponse` answers `transaction_outcome_unknown` with 500 and `"details": {"transaction_state": "unknown"}`: the connection was lost at the COMMIT, and the write may have been saved. Read before you send it again.
+
 ## Development & Verification
 
 ```bash

@@ -109,7 +109,9 @@ export function errorResponse(error: unknown): Response {
   const details =
     error instanceof RepoError && Object.keys(error.details).length > 0
       ? error.details
-      : undefined;
+      : code === "transaction_outcome_unknown"
+        ? { transaction_state: "unknown" }
+        : undefined;
 
   return new Response(
     jsonStringify({

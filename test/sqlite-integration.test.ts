@@ -10,7 +10,7 @@ import {
   httpStatusForError,
   isRepoError,
 } from "../src/index.js";
-import { coneResponse } from "../src/http.js";
+import { coneResponse, errorResponse } from "../src/http.js";
 
 function buildSQLiteDomains() {
   const choiceDoc = {
@@ -350,6 +350,66 @@ void test("SQLite end-to-end: cones, rows, anchor preview/execute, stale 412, cr
     assert.equal((await areasRepo.query(sessA).select("id").rows()).length, 0);
     const finalRow = await groupsRepo.query(sessA).select("id", "title").findRow(created.id);
     assert.equal(finalRow.title, "Updated Meal Plan");
+  } finally {
+    db.close();
+  }
+});
+
+// Needs no server.
+void test("SQLite: a create and an update whose COMMIT is lost answer 500 with an unknown outcome; a refused COMMIT saves nothing", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(
+      "CREATE TABLE chore_areas (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL, area_name TEXT NOT NULL REFERENCES area_names(name) DEFERRABLE INITIALLY DEFERRED); CREATE TABLE area_names (name TEXT PRIMARY KEY); INSERT INTO area_names VALUES ('Kitchen'), ('Hall')",
+    );
+    let lost = false;
+    const exec = db.exec.bind(db);
+    db.exec = (sql) => {
+      exec(sql);
+      if (lost && sql === "COMMIT") throw new Error("private driver text");
+    };
+    const { areasRepo } = buildSQLiteDomains();
+    const session = () => createSession(new SQLiteAdapter(db), { tenant: 101 });
+    const failure = async (write: Promise<unknown>) => {
+      const error: unknown = await write.then(
+        () => assert.fail("the write must fail"),
+        (reason: unknown) => reason,
+      );
+      const response = errorResponse(error);
+      return { status: response.status, body: (await response.json()) as unknown };
+    };
+    const names = () =>
+      db.prepare("SELECT area_name FROM chore_areas ORDER BY id").all().map((row) => row.area_name);
+    const fields = ["id", "area_name"];
+    const unknown = {
+      status: 500,
+      body: {
+        error: {
+          code: "transaction_outcome_unknown",
+          message:
+            "The connection was lost while the write was being saved. It may have been saved.",
+          details: { transaction_state: "unknown" },
+        },
+      },
+    };
+
+    const refused = await failure(
+      areasRepo.createCone(session(), { area_name: "No such name" }, fields),
+    );
+    assert.equal(refused.status, 422);
+    assert.deepEqual(names(), []);
+
+    const created = await areasRepo.createCone(session(), { area_name: "Kitchen" }, fields);
+    const edit = created.data();
+    edit.area_name = "Hall";
+    lost = true;
+    assert.deepEqual(await failure(created.update(edit)), unknown);
+    assert.deepEqual(names(), ["Hall"]);
+    assert.deepEqual(
+      await failure(areasRepo.createCone(session(), { area_name: "Kitchen" }, fields)),
+      unknown,
+    );
+    assert.deepEqual(names(), ["Hall", "Kitchen"]);
   } finally {
     db.close();
   }
