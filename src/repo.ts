@@ -413,7 +413,7 @@ export class Repo {
         );
       }
       const rel = writeRels.get(k);
-      if (rel && rel.writable && Array.isArray(v)) {
+      if (rel && Array.isArray(v)) {
         const items: Record<string, unknown>[] = [];
         const childHB = new Set(
           rel.domain.writes &&

@@ -75,6 +75,7 @@ function ordersInput(extra: Partial<DomainInput> = {}): DomainInput {
       fields: { status: { updatable: true } },
       relationships: {
         items: {
+          ownership: "owned",
           writable: true,
           cardinality: "many",
           allowed_ops: ["insert", "delete"],

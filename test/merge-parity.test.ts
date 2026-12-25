@@ -608,6 +608,7 @@ const CASES: readonly Case[] = [
     writes: {
       relationships: {
         parts: {
+          ownership: "owned",
           writable: true,
           cardinality: "many",
           allowed_ops: ["insert"],

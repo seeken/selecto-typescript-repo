@@ -483,3 +483,53 @@ onEachBackend(
     assert.equal((await plan.preview()).statements.length, 2);
   },
 );
+
+onEachBackend(
+  "only owned and composition allow child writes",
+  async (backend) => {
+    const { adapter, all } = backend;
+    const mine = createSession(adapter, { tenant: 7 });
+    const every = createSession(adapter, { unscoped: true });
+    const create = [{ id: 20, sku: "new", tenant_id: 7 }];
+    for (const ownership of [
+      undefined, null, "shared_reference", "join_only", "unknown",
+    ]) {
+      const document = ordersContract();
+      const rel = document.writes.relationships.items;
+      if (ownership === undefined) delete rel.ownership;
+      else rel.ownership = ownership;
+      const repo = repoOf(document);
+      for (const session of [mine, every]) {
+        const cone = await repo.query(session).select("number", "items.sku").findCone(1);
+        const denied = (write: () => Promise<unknown>) =>
+          refused(backend, write, "repo_relationship_not_writable", 403, String(ownership));
+        await denied(() => repo.createCone(session, { id: 20, number: "n", items: create }));
+        for (const items of [
+          { create },
+          { update: [{ id: 1, sku: "changed" }] },
+          { delete: [{ id: 1 }] },
+          [],
+        ]) {
+          await denied(() => cone.update({ number: "changed", items }));
+        }
+        assert.deepEqual(cone.updatableRelationships, []);
+      }
+    }
+
+    for (const ownership of ["owned", "composition"]) {
+      const document = ordersContract();
+      document.writes.relationships.items.ownership = ownership;
+      const repo = repoOf(document);
+      const load = () => repo.query(mine).select("number", "items.sku").findCone(1);
+      await (await load()).update({ items: { create } });
+      await (await load()).update({ items: { update: [{ id: 20, sku: "changed" }] } });
+      assert.equal((await all("SELECT sku FROM items WHERE id = 20 AND tenant_id = 7"))[0]?.sku, "changed");
+      await (await load()).update({ items: { delete: [{ id: 20 }] } });
+      assert.deepEqual(await all("SELECT id FROM items WHERE id = 20"), []);
+      assert.deepEqual(
+        (await all("SELECT sku FROM items WHERE tenant_id = 8 ORDER BY id")).map((row) => row.sku),
+        ["far", "other"],
+      );
+    }
+  },
+);

@@ -448,9 +448,16 @@ export function childWriteEngine(
   parent: Domain,
   rel: NormalizedWriteRel,
 ): Engine {
-  return holdsChildren(session, parent, false, rel)
+  const engine = holdsChildren(session, parent, false, rel)
     ? boundEngine(session, heldDomain(rel.domain))
     : writeEngine(session, rel.domain);
+  if (!rel.writable) {
+    throw new RepoError(
+      REPO_ERROR_CODES.RELATIONSHIP_NOT_WRITABLE,
+      "relationship is not writable",
+    );
+  }
+  return engine;
 }
 
 export function createSession(

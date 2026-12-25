@@ -120,7 +120,6 @@ function ownedByKey(
   const parentKey = declared("parent_key", "parentKey") ?? parent.primaryKey;
   const childKey = declared("child_key", "childKey", "foreign_key");
   if (
-    rel.ownership !== "owned" ||
     childKey === undefined ||
     (association !== undefined &&
       (association.through !== undefined ||
@@ -254,11 +253,13 @@ export function getWriteRelationships(
           ? rec.maxItems
           : undefined;
 
+    const ownership = typeof rec.ownership === "string" ? rec.ownership : "";
+    const ownsChildren = ownership === "owned" || ownership === "composition";
     out.set(name, {
-      writable: rec.writable === true || rec.enabled === true,
+      writable: ownsChildren && (rec.writable === true || rec.enabled === true),
       cardinality: rec.cardinality === "one" ? "one" : "many",
-      ownership: typeof rec.ownership === "string" ? rec.ownership : "owned",
-      owned: ownedByKey(domain, rec, assoc),
+      ownership,
+      owned: ownsChildren && ownedByKey(domain, rec, assoc),
       allowedOps,
       parentKey,
       childKey,

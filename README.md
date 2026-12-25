@@ -11,13 +11,15 @@ Governed repository and editable **cone** layer for [`@selecto/typescript`](http
 
 A session has a tenant (`{ tenant: 7 }`), or says that it has none (`{ unscoped: true }`). With a tenant, every domain that a query or write uses must declare the column that holds it, `source.tenant_field`. Any other domain is refused with `missing_tenant_scope` (HTTP 403) before the first statement. This holds for every read of a repository, for `createCone`, `Session.engine` and `Session.readEngine`, and for the domain of each selected child collection. There is one exception, below. A to-one relation is part of its root's domain: its rows are limited if its schema declares a tenant field.
 
+Child inserts, updates and deletes require explicit `ownership: "owned"` or `ownership: "composition"`, even in an unscoped session. Other relationships are read-only.
+
 A child collection without a tenant column may be read and written with its parent if the parent's rows are limited to the tenant and own the children. Reads allow this at any depth:
 
 ```json
 "relationships": {"notes": {"ownership": "owned", "parent_key": "id", "child_key": "order_id", "cardinality": "many", "writable": true, "domain": {}}}
 ```
 
-- `ownership` is `owned`, `child_key` is declared, and the association, if there is one, uses the same keys without a join table.
+- `ownership` is `owned` or `composition`, `child_key` is declared, and the association, if there is one, uses the same keys without a join table.
 - `parent_key` is the parent's primary key, or a field that is an upsert conflict target by itself. Two tenants' parents could share any other key, and so their children.
 - The parent declares its tenant column, or is held in the same way by its own parent and is not marked `writes.scope.shared`.
 
