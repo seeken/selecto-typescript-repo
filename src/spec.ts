@@ -127,6 +127,10 @@ function ownedByKey(
         association.relatedKey !== childKey))
   )
     return false;
+  return uniqueParentKey(parent, parentKey);
+}
+
+function uniqueParentKey(parent: Domain, parentKey: string): boolean {
   // A key that several parents may have would mix their children.
   const upsert = asRecord(asRecord(parent.writes?.operations)?.upsert);
   const targets = upsert?.conflict_targets;
@@ -256,7 +260,10 @@ export function getWriteRelationships(
     const ownership = typeof rec.ownership === "string" ? rec.ownership : "";
     const ownsChildren = ownership === "owned" || ownership === "composition";
     out.set(name, {
-      writable: ownsChildren && (rec.writable === true || rec.enabled === true),
+      writable:
+        ownsChildren &&
+        (rec.writable === true || rec.enabled === true) &&
+        uniqueParentKey(domain, parentKey),
       cardinality: rec.cardinality === "one" ? "one" : "many",
       ownership,
       owned: ownsChildren && ownedByKey(domain, rec, assoc),

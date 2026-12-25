@@ -187,6 +187,63 @@ async function refused(
   assert.equal(await stored(), before, label);
 }
 
+for (const unique of [false, true]) {
+  onEachBackend(
+    unique ? "a unique number allows tenant writes" : "a shared number refuses child writes",
+    async (backend) => {
+      const { adapter, all } = backend;
+      const document = ordersContract("number", "order_number");
+      if (unique) {
+        await all("UPDATE orders SET number = 'n2' WHERE id = 2");
+        await all("UPDATE items SET order_number = 'n2' WHERE id = 4");
+        await all("CREATE UNIQUE INDEX order_numbers ON orders(number)");
+        document.writes.operations.upsert = {
+          enabled: true,
+          conflict_targets: [["number"]],
+        };
+      }
+      const mine = createSession(adapter, { tenant: 7 });
+      const repo = repoOf(document);
+      const cone = await repo
+        .query(mine)
+        .select("number", "items.sku")
+        .findCone(1);
+      assert.equal(skus(cone.data()), "own");
+      const edit = (id: number) => () =>
+        cone.update({ items: { update: [{ id, sku: "edited" }] } });
+      if (!unique) {
+        const denied = (write: () => Promise<unknown>) =>
+          refused(backend, write, "repo_relationship_not_writable", 403, "shared number");
+        await denied(edit(1));
+        await denied(edit(2));
+        await denied(() => cone.update({ items: { delete: [{ id: 1 }] } }));
+        await denied(() => repo.createCone(mine, {
+          id: 20, number: "n1", items: [{ id: 20, sku: "new" }],
+        }));
+        assert.deepEqual(cone.updatableRelationships, []);
+
+        // The pair is unique, but the relationship binds only the number.
+        document.writes.operations.upsert = {
+          enabled: true,
+          conflict_targets: [["tenant_id", "number"]],
+        };
+        const composite = await repoOf(document)
+          .query(mine)
+          .select("number", "items.sku")
+          .findCone(1);
+        await denied(() => composite.update({ items: { create: [{ id: 20, sku: "new" }] } }));
+        return;
+      }
+      await refused(backend, edit(2), "repo_unknown_child_identity", 409, "foreign item");
+      assert.equal(skus((await edit(1)()).data()), "edited");
+      assert.deepEqual(
+        (await all("SELECT sku FROM items WHERE tenant_id = 8 ORDER BY id")).map((row) => row.sku),
+        ["far", "other"],
+      );
+    },
+  );
+}
+
 const FORBIDDEN = ["repo_scope_change_forbidden", 403] as const;
 
 onEachBackend(

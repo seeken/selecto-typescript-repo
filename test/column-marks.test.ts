@@ -272,7 +272,12 @@ test("a parent key that is withheld attaches children and is not shown", async (
   const document = contract({ columns: { buyer_id: { hidden: true } } });
   document.source.associations.items.owner_key = "buyer_id";
   document.writes.relationships.items.parent_key = "buyer_id";
-  const { session } = open();
+  document.writes.operations.upsert = {
+    enabled: true,
+    conflict_targets: [["buyer_id"]],
+  };
+  const { db, session } = open();
+  db.exec("CREATE UNIQUE INDEX order_buyer ON cm_orders(buyer_id)");
   const query = define(document).query(session).select("title", "items.sku");
   const expected = {
     id: 1,

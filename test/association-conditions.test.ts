@@ -127,6 +127,15 @@ function ordersContract(items: Doc, change?: (item: Doc) => void): Doc {
     { ...many, related: items.through ? "id" : "order_id" },
     items,
   );
+  if (items.through) {
+    // The join table has no tenant column, as the tables that it relates.
+    const links = contract(items.through.table, {
+      order_ref: "integer",
+      item_ref: "integer",
+    }).source;
+    links.primary_key = "item_ref";
+    orders.schemas[items.through.table] = links;
+  }
   relate(orders, "maker", makers, ...maker);
   relate(item, "maker", makers, ...maker);
   if (!change) {

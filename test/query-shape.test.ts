@@ -71,7 +71,10 @@ function ordersInput(extra: Partial<DomainInput> = {}): DomainInput {
     },
     writes: {
       row_revision: { column: "status" },
-      operations: { update: { enabled: true } },
+      operations: {
+        update: { enabled: true },
+        upsert: { enabled: true, conflict_targets: [["code"]] },
+      },
       fields: { status: { updatable: true } },
       relationships: {
         items: {
@@ -93,13 +96,13 @@ function setup() {
   const db = new DatabaseSync(":memory:");
   db.exec(`
     CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, tier TEXT, region INTEGER);
-    CREATE TABLE orders (id INTEGER PRIMARY KEY, code TEXT, status TEXT, customer_id INTEGER, region INTEGER);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, code TEXT UNIQUE, status TEXT, customer_id INTEGER, region INTEGER);
     CREATE TABLE items (id INTEGER PRIMARY KEY, order_code TEXT, sku TEXT);
-    CREATE TABLE order_tags (order_id INTEGER, customer_id INTEGER);
+    CREATE TABLE order_tags (order_id INTEGER, customer_id INTEGER, region INTEGER);
     INSERT INTO customers VALUES (1, 'Ada', 'gold', 1), (2, 'Bo', 'basic', 1), (3, 'Cy', 'gold', 2);
     INSERT INTO orders VALUES (1, 'A', 'open', 1, 1), (2, 'B', 'open', 2, 1), (3, 'C', 'done', 3, 1), (4, 'D', 'open', 1, 2);
     INSERT INTO items VALUES (1, 'A', 'a1'), (2, 'A', 'a2'), (3, 'C', 'c1');
-    INSERT INTO order_tags VALUES (1, 2), (2, 1);
+    INSERT INTO order_tags VALUES (1, 2, 1), (2, 1, 1);
   `);
   const adapter = new SQLiteAdapter(db);
   const session = createSession(adapter, { unscoped: true });
@@ -152,6 +155,9 @@ void test("the read-only copy of a domain keeps every part a read depends on", a
         table: "order_tags",
         ownerKey: "order_id",
         relatedKey: "customer_id",
+        sourceScopeKey: "region",
+        throughScopeKey: "region",
+        targetScopeKey: "region",
       },
     }),
   };
